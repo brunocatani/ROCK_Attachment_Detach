@@ -500,12 +500,17 @@ namespace rock_attachment_detach
                 if (detail.weaponGenerationKey != generation || !detachableKind(detail.partKind)) {
                     continue;
                 }
+                // The part's source node when ROCK names one, otherwise its
+                // collider (a generated sight has no source node).
+                const bool bySource = detail.sourceKey != 0;
+                const auto sameTarget = [&](const api::weaponparts::Target& t) {
+                    return bySource ? t.sourceKey == detail.sourceKey : t.bodyId == detail.bodyId;
+                };
                 const char* skipped = !s_runtime.looseModOf.contains(detail.omodFormId) ? "no loose mod or model"
-                    : !detail.sourceKey ? "no source key"
-                    : std::ranges::any_of(targets, [&](const auto& t) { return t.sourceKey == detail.sourceKey; })
-                    ? "source already targeted"
-                    : targets.size() == api::weaponparts::kMaxTargets ? "target table full"
-                                                                      : nullptr;
+                    : !bySource && detail.bodyId == api::weaponparts::kNoBody ? "no source or collider"
+                    : std::ranges::any_of(targets, sameTarget)                ? "already targeted"
+                    : targets.size() == api::weaponparts::kMaxTargets         ? "target table full"
+                                                                              : nullptr;
                 const auto& b = detail.localBoundsGame;
                 spdlog::info("  part '{}' kind {} mod {:08X} body {} bounds ({:.1f},{:.1f},{:.1f})-({:.1f},{:.1f},{:.1f}): {}",
                     detail.sourceName, detail.partKind, detail.omodFormId, detail.bodyId, b.min.x, b.min.y, b.min.z,
@@ -517,11 +522,13 @@ namespace rock_attachment_detach
                     continue;
                 }
                 api::weaponparts::Target target{};
-                target.flags = static_cast<std::uint32_t>(api::weaponparts::TargetFlag::MatchSourceKey) |
+                target.flags = static_cast<std::uint32_t>(bySource ? api::weaponparts::TargetFlag::MatchSourceKey
+                                                                   : api::weaponparts::TargetFlag::MatchBodyId) |
                     static_cast<std::uint32_t>(api::weaponparts::TargetFlag::NonExclusive);
                 target.grabMode = api::weaponparts::GrabMode::AttachOnly;
                 target.weaponGenerationKey = generation;
                 target.sourceKey = detail.sourceKey;
+                target.bodyId = bySource ? api::weaponparts::kNoBody : detail.bodyId;
                 target.groupId = 1;
                 targets.push_back(target);
             }
@@ -543,17 +550,28 @@ namespace rock_attachment_detach
             const auto owner = s_runtime.client.owner();
             api::weapon::WeaponState state{};
             api::weaponparts::GripState grip{};
-            constexpr auto equipped = static_cast<std::uint32_t>(api::weapon::WeaponStateFlag::Valid) |
-                static_cast<std::uint32_t>(api::weapon::WeaponStateFlag::WeaponEquipped);
+            // The weapon is in the hand and settled. ROCK's equip transition may
+            // stay active for seconds after that; an unequip it cannot take now
+            // is refused (Busy) and the part stays on the gun.
+            using Flag = api::weapon::WeaponStateFlag;
+            constexpr auto ready = static_cast<std::uint32_t>(Flag::Valid) |
+                static_cast<std::uint32_t>(Flag::WeaponEquipped) | static_cast<std::uint32_t>(Flag::WeaponPresent) |
+                static_cast<std::uint32_t>(Flag::WeaponDrawn) |
+                static_cast<std::uint32_t>(Flag::HandPoseHandoffComplete);
+            constexpr auto pending =
+                static_cast<std::uint32_t>(Flag::IdentityPending) | static_cast<std::uint32_t>(Flag::DrawPending);
             const bool supported = s_runtime.weapon->getWeaponState(owner, 0, &state) == api::Status::Ok &&
-                (state.flags & equipped) == equipped &&
-                (state.flags & static_cast<std::uint32_t>(api::weapon::WeaponStateFlag::TransitionActive)) == 0 &&
+                (state.flags & ready) == ready && (state.flags & pending) == 0 &&
                 state.supportHand != api::Hand::None && state.firingHand != api::Hand::None &&
                 s_runtime.parts->getGripState(owner, state.supportHand, &grip) == api::Status::Ok && grip.active &&
                 grip.weaponSlot == 0 && detachableKind(grip.partKind) && s_runtime.looseModOf.contains(grip.omodFormId);
             auto& lease = s_runtime.lease;
             if (!supported) {
                 // A grip on a detachable part that cannot lease yet: say once why.
+                if (state.firingHand != api::Hand::None && !grip.active) {
+                    static_cast<void>(s_runtime.parts->getGripState(owner,
+                        state.firingHand == api::Hand::Left ? api::Hand::Right : api::Hand::Left, &grip));
+                }
                 if (grip.active && detachableKind(grip.partKind) && grip.gripSequence != s_runtime.blockedGrip) {
                     s_runtime.blockedGrip = grip.gripSequence;
                     spdlog::info("Grip on part {:08X} waits: weapon flags {:#x} support hand {} firing hand {}",
