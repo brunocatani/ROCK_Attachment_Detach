@@ -218,8 +218,9 @@ namespace rock_attachment_detach::native_mods
             return success && write.foundObject == weapon;
         }
 
-        void collectChildPoints(const RE::NiAVObject* object, const int depth, std::vector<std::string>& names)
+        void collectChildPoints(const RE::NiAVObject* object, const int depth, ChildPoints& points)
         {
+            auto& names = points.names;
             if (!object || !names.empty()) {
                 return;
             }
@@ -230,13 +231,14 @@ namespace rock_attachment_detach::native_mods
                         continue;
                     }
                     const auto* bytes = reinterpret_cast<const std::uint8_t*>(extra);
-                    const auto* points = *reinterpret_cast<const RE::BSFixedString* const*>(bytes + 0x18);
+                    const auto* strings = *reinterpret_cast<const RE::BSFixedString* const*>(bytes + 0x18);
                     const auto count = *reinterpret_cast<const std::uint32_t*>(bytes + 0x28);
-                    for (std::uint32_t i = 0; points && i < count && i < 16; ++i) {
-                        if (const char* name = points[i].c_str(); name && *name) {
+                    for (std::uint32_t i = 0; strings && i < count && i < 16; ++i) {
+                        if (const char* name = strings[i].c_str(); name && *name) {
                             names.emplace_back(name);
                         }
                     }
+                    points.modelRoot = object;
                     return;
                 }
             }
@@ -245,7 +247,7 @@ namespace rock_attachment_detach::native_mods
                 return;
             }
             for (const auto& child : node->children) {
-                collectChildPoints(child.get(), depth - 1, names);
+                collectChildPoints(child.get(), depth - 1, points);
             }
         }
     }
@@ -301,7 +303,18 @@ namespace rock_attachment_detach::native_mods
         static_assert(offsetof(ParentPoint, scale) == 0x34);
         static_assert(sizeof(ParentPoint) == 0x38);
 
-        [[nodiscard]] std::optional<RE::NiPoint3> parentPointWorld(RE::NiAVObject* object, const std::string_view name,
+        // A NIF quaternion (w, x, y, z) as the rotation matrix of a column vector.
+        [[nodiscard]] RE::NiMatrix3 rotationOf(const float (&q)[4]) noexcept
+        {
+            const float w = q[0], x = q[1], y = q[2], z = q[3];
+            RE::NiMatrix3 m{};
+            m.entry[0] = { 1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y), 0 };
+            m.entry[1] = { 2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x), 0 };
+            m.entry[2] = { 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y), 0 };
+            return m;
+        }
+
+        [[nodiscard]] std::optional<RE::NiTransform> parentPointWorld(RE::NiAVObject* object, const std::string_view name,
             const int depth)
         {
             if (!object) {
@@ -328,7 +341,11 @@ namespace rock_attachment_detach::native_mods
                             continue;
                         }
                         const RE::NiPoint3 local{ point->translation[0], point->translation[1], point->translation[2] };
-                        return parent->world.translate + parent->world.rotate * (local * parent->world.scale);
+                        RE::NiTransform world{};
+                        world.translate = parent->world.translate + parent->world.rotate * (local * parent->world.scale);
+                        world.rotate = parent->world.rotate * rotationOf(point->rotation);
+                        world.scale = parent->world.scale * point->scale;
+                        return world;
                     }
                 }
             }
@@ -345,24 +362,24 @@ namespace rock_attachment_detach::native_mods
         }
     }
 
-    std::optional<RE::NiPoint3> connectPointWorld(RE::NiAVObject* gun, const std::string_view name)
+    std::optional<RE::NiTransform> connectPointWorld(RE::NiAVObject* gun, const std::string_view name)
     {
         if (!gun || !available()) {
             return std::nullopt;
         }
         if (const auto* node = findNamed(gun, name, 12)) {
-            return node->world.translate;
+            return node->world;
         }
         return parentPointWorld(gun, name, 12);
     }
 
-    std::vector<std::string> childConnectPoints(const RE::NiAVObject* root)
+    ChildPoints childConnectPoints(const RE::NiAVObject* root)
     {
-        std::vector<std::string> names;
+        ChildPoints points;
         if (available()) {
-            collectChildPoints(root, 3, names);
+            collectChildPoints(root, 3, points);
         }
-        return names;
+        return points;
     }
 
     void notifyStacksChanged(RE::PlayerCharacter* player, RE::TESObjectWEAP* weapon) noexcept

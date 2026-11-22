@@ -128,6 +128,12 @@ namespace rock_attachment_detach
             presentation::Label label{};
             // The gun's connect point nodes the part plugs into ("P-Muzzle").
             std::vector<std::string> slotNodes;
+            // The part's centre in its model's frame. ROCK centres the loose
+            // model on the reference, so this is where the reference's root
+            // sits once the part is on the gun: the model's root goes onto the
+            // connect point, and many parts are authored in the gun's frame
+            // with that point at the gun's origin.
+            RE::NiPoint3 centre{};
             bool slotMissingReported{ false };
             bool armed{ false };
         };
@@ -712,10 +718,16 @@ namespace rock_attachment_detach
                 lowered(held.label.part).find(lowered(held.label.weapon)) != std::string::npos) {
                 held.label.weapon.clear();
             }
-            for (const auto& point : native_mods::childConnectPoints(reference.Get3D())) {
+            auto* root3D = reference.Get3D();
+            const auto points = native_mods::childConnectPoints(root3D);
+            for (const auto& point : points.names) {
                 if (point.size() > 2 && point.starts_with("C-")) {
                     held.slotNodes.push_back("P-" + point.substr(2));
                 }
+            }
+            if (points.modelRoot && root3D && points.modelRoot->world.scale > 1.0e-4f) {
+                const auto& model = points.modelRoot->world;
+                held.centre = model.rotate.Transpose() * (root3D->world.translate - model.translate) * (1.0f / model.scale);
             }
             std::string slots;
             for (const auto& name : held.slotNodes) {
@@ -931,7 +943,8 @@ namespace rock_attachment_detach
             if (held.mod && weaponReady && player && player->vrNodes.equippedWeaponNode) {
                 for (const auto& name : held.slotNodes) {
                     if (const auto point = native_mods::connectPointWorld(player->vrNodes.equippedWeaponNode, name)) {
-                        slot = presentation::Point{ point->x, point->y, point->z };
+                        const auto target = point->translate + point->rotate * (held.centre * point->scale);
+                        slot = presentation::Point{ target.x, target.y, target.z };
                         break;
                     }
                 }

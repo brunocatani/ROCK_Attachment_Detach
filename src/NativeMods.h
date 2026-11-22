@@ -64,12 +64,18 @@ namespace rock_attachment_detach::native_mods
 
     // The connect points a part model plugs into ("C-Muzzle"), from the
     // BSConnectPoint::Children ("CPT") of the model's root or a node up to
-    // three levels below it. The gun hosts the matching "P-" node.
-    [[nodiscard]] std::vector<std::string> childConnectPoints(const RE::NiAVObject* root);
+    // three levels below it, and that node: the part model's root, which the
+    // engine places on the gun's matching "P-" connect point.
+    struct ChildPoints
+    {
+        std::vector<std::string> names;
+        const RE::NiAVObject* modelRoot{ nullptr };
+    };
+    [[nodiscard]] ChildPoints childConnectPoints(const RE::NiAVObject* root);
 
-    // World position of the gun's connect point `name` ("P-Muzzle"): the node
-    // of that name while a part fills the slot, otherwise the point of that
-    // name in a BSConnectPoint::Parents ("CPA") of the gun's models, which
-    // the engine turns into that node only when a part attaches.
-    [[nodiscard]] std::optional<RE::NiPoint3> connectPointWorld(RE::NiAVObject* gun, std::string_view name);
+    // World transform of the gun's connect point `name` ("P-Muzzle"): the
+    // node of that name while a part fills the slot, otherwise the point of
+    // that name in a BSConnectPoint::Parents ("CPA") of the gun's models,
+    // which the engine turns into that node only when a part attaches.
+    [[nodiscard]] std::optional<RE::NiTransform> connectPointWorld(RE::NiAVObject* gun, std::string_view name);
 }
