@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cctype>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -179,6 +180,9 @@ namespace rock_attachment_detach
             std::unordered_set<std::uint32_t> partSlots;
             // Object mod -> the name of the gun it belongs to ("" when unknown).
             std::unordered_map<std::uint32_t, std::string> weaponNameOf;
+            // A folded bipod's object mod -> its deployed one, and back.
+            std::unordered_map<std::uint32_t, std::uint32_t> bipodPartner;
+            std::unordered_set<std::uint32_t> bipodDeployed;
             // The detachable parts learned from ROCK's classification: one
             // loose item model per loose mod, kept in the co-save so parts in the
             // world show their model from the first frame after a load.
@@ -202,6 +206,176 @@ namespace rock_attachment_detach
             return s_runtime.frameCallback != 0;
         }
 
+        // Bipods. Guns that can fold and deploy a bipod ship it as two object
+        // mods of one attach point named alike, one folded and one deployed
+        // ("Bipod - Collapsed" / "Bipod - Extended", "[Bipod] Folded" /
+        // "[Bipod] Unfolded", "Magpul - Inactive" / "Magpul - Active"); folding
+        // swaps one for the other, as the workbench would. Editor IDs are not
+        // loaded on VR, so the pair is found from the names and model files.
+        enum class Fold : std::uint8_t
+        {
+            Unknown,
+            Folded,
+            Deployed,
+        };
+
+        // Lower-case words; camel case and letter/digit changes split words.
+        [[nodiscard]] std::vector<std::string> wordsOf(const std::string_view text)
+        {
+            std::vector<std::string> words;
+            std::string word;
+            const auto flush = [&] {
+                if (!word.empty()) {
+                    words.push_back(std::move(word));
+                    word.clear();
+                }
+            };
+            unsigned char previous = 0;
+            for (const char c : text) {
+                const auto u = static_cast<unsigned char>(c);
+                if (!std::isalnum(u)) {
+                    flush();
+                    previous = 0;
+                    continue;
+                }
+                if (previous && ((std::islower(previous) && std::isupper(u)) ||
+                                    (std::isalpha(previous) != 0) != (std::isalpha(u) != 0))) {
+                    flush();
+                }
+                word.push_back(static_cast<char>(std::tolower(u)));
+                previous = u;
+            }
+            flush();
+            return words;
+        }
+
+        [[nodiscard]] bool isFoldWord(const std::string& w)
+        {
+            return w == "folded" || w == "collapsed" || w == "up" || w == "closed" || w == "inactive" || w == "stowed" ||
+                w == "fold";
+        }
+
+        [[nodiscard]] bool isDeployWord(const std::string& w)
+        {
+            return w == "unfolded" || w == "down" || w == "open" || w == "opened" || w == "active" || w == "deployed" ||
+                w == "uncollapsed" || w == "unfold";
+        }
+
+        // "Extended" deploys only on its own; beside another state word it is
+        // leg length ("folded Extended").
+        [[nodiscard]] bool isLengthWord(const std::string& w) { return w == "extended" || w == "extend" || w == "ex"; }
+
+        [[nodiscard]] Fold foldOf(const std::vector<std::string>& words)
+        {
+            const bool folded = std::ranges::any_of(words, isFoldWord);
+            const bool deployed = std::ranges::any_of(words, isDeployWord);
+            if (folded != deployed) {
+                return folded ? Fold::Folded : Fold::Deployed;
+            }
+            return !folded && std::ranges::any_of(words, isLengthWord) ? Fold::Deployed : Fold::Unknown;
+        }
+
+        // The words that name the bipod itself, without state words and numbers.
+        [[nodiscard]] std::string stemOf(const std::vector<std::string>& words)
+        {
+            const bool stated = std::ranges::any_of(words, [](const auto& w) { return isFoldWord(w) || isDeployWord(w); });
+            std::string stem;
+            for (const auto& w : words) {
+                const bool digits = std::ranges::all_of(w, [](unsigned char c) { return std::isdigit(c) != 0; });
+                if (isFoldWord(w) || isDeployWord(w) || (isLengthWord(w) && !stated) || digits) {
+                    continue;
+                }
+                stem += stem.empty() ? w : " " + w;
+            }
+            return stem;
+        }
+
+        struct BipodCandidate
+        {
+            std::uint32_t mod{ 0 };
+            std::uint32_t slot{ 0 };
+            Fold fold{ Fold::Unknown };
+            // The state word is in the displayed name, not only the model file.
+            bool named{ false };
+            std::string nameStem;
+            std::string modelStem;
+        };
+
+        [[nodiscard]] std::optional<BipodCandidate> bipodCandidate(RE::BGSMod::Attachment::Mod* mod)
+        {
+            const char* model = static_cast<const RE::TESModel*>(mod)->model.c_str();
+            if (!model || !*model) {
+                return std::nullopt;
+            }
+            std::string_view file{ model };
+            file = file.substr(file.find_last_of("\\/") == std::string_view::npos ? 0 : file.find_last_of("\\/") + 1);
+            file = file.substr(0, file.find_last_of('.'));
+            const auto name = RE::TESFullName::GetFullName(*mod, false);
+            const auto nameWords = wordsOf(name);
+            const auto modelWords = wordsOf(file);
+            const auto bipod = [](const std::vector<std::string>& words) {
+                return std::ranges::any_of(words, [](const auto& w) { return w.find("bipod") != std::string::npos; });
+            };
+            if (!bipod(nameWords) && !bipod(modelWords)) {
+                return std::nullopt;
+            }
+            const auto* slot = native_mods::attachPointOf(mod);
+            BipodCandidate candidate{};
+            candidate.mod = mod->GetFormID();
+            candidate.slot = slot ? slot->GetFormID() : 0;
+            candidate.fold = foldOf(nameWords);
+            candidate.named = candidate.fold != Fold::Unknown;
+            if (!candidate.named) {
+                candidate.fold = foldOf(modelWords);
+            }
+            candidate.nameStem = stemOf(nameWords);
+            candidate.modelStem = stemOf(modelWords);
+            return candidate;
+        }
+
+        // Pairs a folded and a deployed bipod of one attach point and stem; one
+        // side may carry no state word when the other does ("Bipod (folded)" /
+        // "Bipod"). At least one of the two names states it, so a model file
+        // alone ("..._OpenedBipod" barrel) never makes a pair.
+        void pairBipods(const std::vector<BipodCandidate>& candidates)
+        {
+            for (const bool byName : { true, false }) {
+                std::map<std::pair<std::uint32_t, std::string>, std::vector<const BipodCandidate*>> groups;
+                for (const auto& c : candidates) {
+                    if (c.slot) {
+                        groups[{ c.slot, byName ? c.nameStem : c.modelStem }].push_back(&c);
+                    }
+                }
+                for (const auto& [key, members] : groups) {
+                    std::vector<const BipodCandidate*> folded, deployed, unknown;
+                    for (const auto* c : members) {
+                        (c->fold == Fold::Folded ? folded : c->fold == Fold::Deployed ? deployed : unknown).push_back(c);
+                    }
+                    const BipodCandidate* f = nullptr;
+                    const BipodCandidate* d = nullptr;
+                    if (folded.size() == 1 && deployed.size() == 1) {
+                        f = folded[0];
+                        d = deployed[0];
+                    } else if (folded.size() == 1 && deployed.empty() && unknown.size() == 1) {
+                        f = folded[0];
+                        d = unknown[0];
+                    } else if (deployed.size() == 1 && folded.empty() && unknown.size() == 1) {
+                        f = unknown[0];
+                        d = deployed[0];
+                    }
+                    if (!f || !d || !(f->named || d->named) || s_runtime.bipodPartner.contains(f->mod) ||
+                        s_runtime.bipodPartner.contains(d->mod)) {
+                        continue;
+                    }
+                    s_runtime.bipodPartner.emplace(f->mod, d->mod);
+                    s_runtime.bipodPartner.emplace(d->mod, f->mod);
+                    s_runtime.bipodDeployed.insert(d->mod);
+                }
+            }
+            spdlog::info("Bipods that fold and deploy: {} pairs of {} bipod parts", s_runtime.bipodDeployed.size(),
+                candidates.size());
+        }
+
         // Every weapon object mod with its own model and a loose mod. Which of
         // them detach is ROCK's classification of the part on the gun: keyword
         // editor IDs, which would name attach points, are not loaded on VR.
@@ -211,10 +385,14 @@ namespace rock_attachment_detach
             if (!data || !native_mods::available()) {
                 return;
             }
+            std::vector<BipodCandidate> bipods;
             for (auto* mod : data->GetFormArray<RE::BGSMod::Attachment::Mod>()) {
                 if (!mod || (mod->GetFormFlags() & kModCollectionFlag) != 0 ||
                     mod->targetFormType.get() != RE::ENUM_FORM_ID::kWEAP) {
                     continue;
+                }
+                if (auto bipod = bipodCandidate(mod)) {
+                    bipods.push_back(std::move(*bipod));
                 }
                 const char* model = static_cast<const RE::TESModel*>(mod)->model.c_str();
                 auto* loose = model && *model ? native_mods::looseModOf(mod) : nullptr;
@@ -226,6 +404,7 @@ namespace rock_attachment_detach
                 }
             }
             spdlog::info("Weapon parts with a model and a loose mod: {}", s_runtime.looseModOf.size());
+            pairBipods(bipods);
         }
 
         // Sends the learned models to ROCK when they changed. Any thread: ROCK
@@ -555,6 +734,72 @@ namespace rock_attachment_detach
                 spdlog::warn("Detach of {:08X}: the changed {:08X} stack was not found; it stays in the inventory",
                     modId, state.weaponFormId);
             }
+        }
+
+        // The press on a bipod that folds: take the weapon out of the firing
+        // hand, put the other state's object mod into that exact stack (it
+        // replaces this one in the same attach point) and equip it back.
+        void beginBipodSwap(const api::weapon::WeaponState& state, const std::uint32_t modId) noexcept
+        {
+            const auto partner = s_runtime.bipodPartner.find(modId);
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            auto* weapon = RE::TESForm::GetFormByID<RE::TESObjectWEAP>(state.weaponFormId);
+            auto* next = partner != s_runtime.bipodPartner.end()
+                ? RE::TESForm::GetFormByID<RE::BGSMod::Attachment::Mod>(partner->second)
+                : nullptr;
+            if (!player || !player->inventoryList || !weapon || !next) {
+                spdlog::warn("Bipod swap of {:08X} on {:08X} skipped: player, weapon or other state unavailable", modId,
+                    state.weaponFormId);
+                return;
+            }
+            const auto identity = equippedStackWith(*player, weapon, modId);
+            if (!identity) {
+                spdlog::warn("Bipod swap skipped: the equipped {:08X} does not carry {:08X}", state.weaponFormId, modId);
+                return;
+            }
+            releaseLease();
+            const auto unequip = s_runtime.weapon->unequipWeapon(s_runtime.client.owner(), 0, state.weaponFormId);
+            if (unequip != api::Status::Ok) {
+                spdlog::warn("Bipod swap of {:08X} skipped: ROCK refused to unequip {:08X} (status {})", modId,
+                    state.weaponFormId, static_cast<std::uint32_t>(unequip));
+                return;
+            }
+            auto& job = s_runtime.detach;
+            job = {};
+            job.step = Step::Delivering;
+            job.firingHand = state.firingHand;
+            job.supportHand = state.supportHand;
+            job.weapon = state.weaponFormId;
+            job.mod = next->GetFormID();
+            const auto* stack = unwornStackLike(*player, weapon, *identity);
+            if (!stack) {
+                job = {};
+                spdlog::warn("Bipod swap of {:08X}: the unequipped {:08X} stack was not found; it stays in the inventory",
+                    modId, state.weaponFormId);
+                return;
+            }
+            const auto unchangedIndex = stackIndexOf(*player, weapon, stack);
+            const bool swapped = native_mods::attachModToStack(player, weapon, stack, next);
+            native_mods::notifyStacksChanged(player, weapon);
+            const auto changed = swapped ? attachedStack(*player, weapon, *identity, next->GetFormID()) : std::nullopt;
+            const auto index = changed ? std::optional<std::uint32_t>(changed->index) : unchangedIndex;
+            spdlog::info("Bipod {:08X} -> {:08X} ({}) on {:08X}: swapped={} stackIndex={}", modId, next->GetFormID(),
+                s_runtime.bipodDeployed.contains(next->GetFormID()) ? "deploy" : "fold", state.weaponFormId,
+                changed.has_value(), index ? static_cast<int>(*index) : -1);
+            if (index) {
+                requestEquip(job, *index);
+            } else {
+                job.equipDone = true;
+                spdlog::warn("Bipod swap of {:08X}: the {:08X} stack was not found; it stays in the inventory", modId,
+                    state.weaponFormId);
+            }
+        }
+
+        // A part the support hand may grip for the trigger: a detachable part
+        // with a loose mod, or a bipod that folds.
+        [[nodiscard]] bool triggerPart(const std::uint32_t kind, const std::uint32_t mod)
+        {
+            return s_runtime.bipodPartner.contains(mod) || (detachableKind(kind) && s_runtime.looseModOf.contains(mod));
         }
 
         void pollDetach(const api::core::Snapshot& snapshot) noexcept
@@ -1038,7 +1283,8 @@ namespace rock_attachment_detach
             std::vector<api::weaponparts::Target> targets;
             for (std::uint32_t i = 0; i < (std::min)(count, static_cast<std::uint32_t>(details.size())); ++i) {
                 const auto& detail = details[i];
-                if (detail.weaponGenerationKey != generation || !detachableKind(detail.partKind)) {
+                const bool bipod = s_runtime.bipodPartner.contains(detail.omodFormId);
+                if (detail.weaponGenerationKey != generation || (!detachableKind(detail.partKind) && !bipod)) {
                     continue;
                 }
                 // The part's source node when ROCK names one, otherwise its
@@ -1047,15 +1293,15 @@ namespace rock_attachment_detach
                 const auto sameTarget = [&](const api::weaponparts::Target& t) {
                     return bySource ? t.sourceKey == detail.sourceKey : t.bodyId == detail.bodyId;
                 };
-                const char* skipped = !s_runtime.looseModOf.contains(detail.omodFormId) ? "no loose mod or model"
+                const char* skipped = !bipod && !s_runtime.looseModOf.contains(detail.omodFormId) ? "no loose mod or model"
                     : !bySource && detail.bodyId == api::weaponparts::kNoBody ? "no source or collider"
                     : std::ranges::any_of(targets, sameTarget)                ? "already targeted"
                     : targets.size() == api::weaponparts::kMaxTargets         ? "target table full"
                                                                               : nullptr;
                 const auto& b = detail.localBoundsGame;
-                spdlog::info("  part '{}' kind {} mod {:08X} body {} bounds ({:.1f},{:.1f},{:.1f})-({:.1f},{:.1f},{:.1f}): {}",
+                spdlog::info("  part '{}' kind {} mod {:08X} body {} bounds ({:.1f},{:.1f},{:.1f})-({:.1f},{:.1f},{:.1f}): {}{}",
                     detail.sourceName, detail.partKind, detail.omodFormId, detail.bodyId, b.min.x, b.min.y, b.min.z,
-                    b.max.x, b.max.y, b.max.z, skipped ? skipped : "target");
+                    b.max.x, b.max.y, b.max.z, skipped ? skipped : "target", bipod ? " (bipod that folds)" : "");
                 if (s_runtime.looseModOf.contains(detail.omodFormId)) {
                     learn(detail.omodFormId);
                     learnSlot(s_runtime.slotOf[detail.omodFormId]);
@@ -1106,7 +1352,7 @@ namespace rock_attachment_detach
                 (state.flags & ready) == ready && (state.flags & pending) == 0 &&
                 state.supportHand != api::Hand::None && state.firingHand != api::Hand::None &&
                 s_runtime.parts->getGripState(owner, state.supportHand, &grip) == api::Status::Ok && grip.active &&
-                grip.weaponSlot == 0 && detachableKind(grip.partKind) && s_runtime.looseModOf.contains(grip.omodFormId);
+                grip.weaponSlot == 0 && triggerPart(grip.partKind, grip.omodFormId);
             auto& lease = s_runtime.lease;
             if (!supported) {
                 // A grip on a detachable part that cannot lease yet: say once why.
@@ -1114,7 +1360,7 @@ namespace rock_attachment_detach
                     static_cast<void>(s_runtime.parts->getGripState(owner,
                         state.firingHand == api::Hand::Left ? api::Hand::Right : api::Hand::Left, &grip));
                 }
-                if (grip.active && detachableKind(grip.partKind) && grip.gripSequence != s_runtime.blockedGrip) {
+                if (grip.active && triggerPart(grip.partKind, grip.omodFormId) && grip.gripSequence != s_runtime.blockedGrip) {
                     s_runtime.blockedGrip = grip.gripSequence;
                     spdlog::info("Grip on part {:08X} waits: weapon flags {:#x} support hand {} firing hand {}",
                         grip.omodFormId, state.flags, static_cast<std::uint32_t>(state.supportHand),
@@ -1160,7 +1406,11 @@ namespace rock_attachment_detach
                 return;
             }
             if (trigger.pressSequence != *lease.baseline) {
-                beginDetach(state, grip.omodFormId);
+                if (s_runtime.bipodPartner.contains(grip.omodFormId)) {
+                    beginBipodSwap(state, grip.omodFormId);
+                } else {
+                    beginDetach(state, grip.omodFormId);
+                }
             }
         }
 
