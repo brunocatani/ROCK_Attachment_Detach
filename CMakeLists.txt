@@ -19,13 +19,34 @@ set(ROCK_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../main_projects/ROCK/in
 if(NOT EXISTS "${ROCK_INCLUDE_DIR}/ROCK/Client.h")
   message(FATAL_ERROR "ROCK_INCLUDE_DIR does not contain ROCK/Client.h: ${ROCK_INCLUDE_DIR}")
 endif()
-add_library(ROCK_Attachment_Detach SHARED src/Plugin.cpp src/AttachmentDetach.cpp src/NativeMods.cpp "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
+# RPS UI Framework draws the part label and slot marker; it is bound at runtime and
+# the addon works without it. Its panels are drawn with Dear ImGui: this copy only
+# issues calls into the context RPS UI owns, so it is built with RPS UI's shared
+# configuration and no renderer backend.
+set(RPSUI_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../ui_mods/RPS_UI_Framework/include" CACHE PATH
+  "RPS UI Framework public header directory")
+if(NOT EXISTS "${RPSUI_INCLUDE_DIR}/RPS_UI_Framework/PassivePanel.h")
+  message(FATAL_ERROR "RPSUI_INCLUDE_DIR does not contain RPS_UI_Framework/PassivePanel.h: ${RPSUI_INCLUDE_DIR}")
+endif()
+set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../devtools/imgui" CACHE PATH
+  "Dear ImGui sources, the revision RPS UI Framework names")
+if(NOT EXISTS "${IMGUI_DIR}/imgui.cpp")
+  message(FATAL_ERROR "IMGUI_DIR does not contain imgui.cpp: ${IMGUI_DIR}")
+endif()
+add_library(attachment_imgui STATIC "${IMGUI_DIR}/imgui.cpp" "${IMGUI_DIR}/imgui_draw.cpp"
+  "${IMGUI_DIR}/imgui_tables.cpp" "${IMGUI_DIR}/imgui_widgets.cpp")
+target_include_directories(attachment_imgui PUBLIC "${IMGUI_DIR}" "${RPSUI_INCLUDE_DIR}")
+target_compile_features(attachment_imgui PUBLIC cxx_std_23)
+target_compile_definitions(attachment_imgui PUBLIC IMGUI_USER_CONFIG="RPS_UI_Framework/ImGuiBuild.h")
+
+add_library(ROCK_Attachment_Detach SHARED src/Plugin.cpp src/AttachmentDetach.cpp src/NativeMods.cpp
+  src/PartPresentation.cpp "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
 target_include_directories(ROCK_Attachment_Detach PRIVATE "${ROCK_INCLUDE_DIR}" src)
 target_compile_features(ROCK_Attachment_Detach PRIVATE cxx_std_23)
 target_compile_definitions(ROCK_Attachment_Detach PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX NOMMNOSOUND UNICODE _UNICODE)
 target_compile_options(ROCK_Attachment_Detach PRIVATE /W4 /wd4715 /utf-8 /Zi /permissive-)
 target_link_options(ROCK_Attachment_Detach PRIVATE /DEBUG:FULL)
-target_link_libraries(ROCK_Attachment_Detach PRIVATE CommonLibF4::CommonLibF4 shell32.lib)
+target_link_libraries(ROCK_Attachment_Detach PRIVATE CommonLibF4::CommonLibF4 attachment_imgui shell32.lib)
 target_precompile_headers(ROCK_Attachment_Detach PRIVATE src/PCH.h)
 
 # Tests: add executables whose target names contain "Tests" and register them with add_test.

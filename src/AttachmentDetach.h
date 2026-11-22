@@ -17,9 +17,17 @@
  * write that removes the object mod (NativeMods.h) and the order of the
  * steps. The parts it has learned are kept in its co-save.
  *
- * Thread model: everything runs on the game's main thread (F4SE messages,
- * F4SE serialization callbacks and ROCK's frame callback), so nothing here is
- * locked.
+ * Attach is the reverse: a hand holds a loose part at the slot of the gun in
+ * the other hand where the workbench's fit test accepts it, and pulls its
+ * trigger. Grab requestHeldInventoryStash puts the part into the inventory,
+ * the stack write attaches it (the part it replaces returns to the
+ * inventory), and the weapon goes back into the firing hand. A label follows
+ * a held part and a marker shows its slot (PartPresentation.h).
+ *
+ * Thread model: everything here runs on the game's main thread (F4SE
+ * messages, F4SE serialization callbacks and ROCK's frame callback), so
+ * nothing here is locked. Only the label's draw runs on the render thread
+ * (PartPresentation.h).
  */
 namespace rock_attachment_detach
 {

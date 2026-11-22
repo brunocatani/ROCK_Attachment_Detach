@@ -21,11 +21,36 @@ namespace rock_attachment_detach::native_mods
         // - ModifyModDataFunctor: vtable 142D45A88 has one virtual, WriteDataImpl
         //   1401B02E0 at slot 0. On removal (+0x29 false) it removes +0x10 at
         //   index +0x28 from the stack's object-instance extra, stores "mod count
-        //   decreased" into *(+0x20) and rebuilds the stack's instance data.
+        //   decreased" into *(+0x20) and rebuilds the stack's instance data. On
+        //   attach (+0x29 true) it calls 14003CBA0(extra, mod, index +0x28, 1, 1),
+        //   which first removes the non-collection mods of the same attach point
+        //   (mod+0xC0) and index, then drops mods no attach parent offers
+        //   (14003D270 with 14015B790(object)) and ANDs "the stack carries mod"
+        //   (14003CFE0) into *(+0x20).
+        // - 140553B90 returns the keyword at (type, index) of the typed keyword
+        //   table at 145A3BA40 (18 types, BSTArray stride 0x18). 14003CBA0,
+        //   1402D7940 and the ExamineMenu filter 140BBF6F0 call it with type 2 and
+        //   the OMOD's attach point index at +0xC0.
+        // - 1402D9510 looks an OMOD up in the side table at 143708ED8 and returns
+        //   its target keyword array { u16* indices; u32 count }; 1402DA6F0 reads
+        //   it as type-5 indices and requires the item to have every keyword.
+        // - 1402D7940 (mod, object, extra list) is the workbench's fit test: the
+        //   ExamineMenu filter 140BBF6F0 calls it for each candidate OMOD. It
+        //   checks the target form type (+0xC2 against object+0x1A), the target
+        //   keywords, and the attach point in the object's attach parents or in
+        //   those of a mod in the extra list's object-instance extra.
+        // - BSConnectPoint::Children (vtable 142E823B8; factory 141DEF090 and
+        //   LoadBinary 141DEEE40, slot 29): BSTArray<BSFixedString> of point names
+        //   at +0x18 (count at +0x28), skinned flag at +0x30.
         constexpr std::uintptr_t kGetLooseMod = 0x2D7BA0;
         constexpr std::uintptr_t kWriteStacks = 0x3E3700;
         constexpr std::uintptr_t kModifyModDataVtable = 0x2D45A88;
         constexpr std::uintptr_t kModifyModDataWrite = 0x1B02E0;
+        constexpr std::uintptr_t kTypedKeyword = 0x553B90;
+        constexpr std::uintptr_t kTargetKeywords = 0x2D9510;
+        constexpr std::uintptr_t kModFits = 0x2D7940;
+        constexpr std::uintptr_t kConnectChildrenVtable = 0x2E823B8;
+        constexpr std::uintptr_t kConnectChildrenLoad = 0x1DEEE40;
 
         constexpr auto kGetLooseModBytes = std::to_array<std::uint8_t>({ 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48,
             0x8B, 0xD9, 0x48, 0x8B, 0xD1, 0x48, 0x8D, 0x4C, 0x24, 0x30, 0x45, 0x33, 0xC0 });
@@ -34,7 +59,22 @@ namespace rock_attachment_detach::native_mods
         constexpr auto kModifyModDataWriteBytes = std::to_array<std::uint8_t>({ 0x48, 0x89, 0x5C, 0x24, 0x18, 0x55,
             0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x41, 0x0F, 0xB6 });
 
+        constexpr auto kTypedKeywordBytes =
+            std::to_array<std::uint8_t>({ 0x8D, 0x41, 0xFF, 0x83, 0xF8, 0x11, 0x77, 0x2C, 0x48, 0x63, 0xC1 });
+        constexpr auto kTargetKeywordsBytes = std::to_array<std::uint8_t>({ 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48,
+            0x8B, 0xD9, 0x48, 0x8B, 0xD1, 0x48, 0x8D, 0x4C, 0x24, 0x30, 0x45, 0x33, 0xC0 });
+        constexpr auto kModFitsBytes = std::to_array<std::uint8_t>({ 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74,
+            0x24, 0x18, 0x55, 0x57, 0x41, 0x56, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC });
+
         using GetLooseMod = RE::TESObjectMISC* (*)(const RE::BGSMod::Attachment::Mod*);
+        using TypedKeyword = RE::BGSKeyword* (*)(std::uint32_t, std::uint16_t);
+        struct KeywordIndices
+        {
+            const std::uint16_t* indices;
+            std::uint32_t count;
+        };
+        using TargetKeywords = const KeywordIndices* (*)(const RE::BGSMod::Attachment::Mod*);
+        using ModFits = bool (*)(const RE::BGSMod::Attachment::Mod*, RE::TESBoundObject*, RE::ExtraDataList*);
         using ItemFilter = bool (*)(RE::TESBoundObject*, RE::TESBoundObject*);
         using WriteStacks = void (*)(RE::TESObjectREFR*, RE::TESBoundObject*,
             RE::BGSInventoryItem::StackDataCompareFunctor*, RE::BGSInventoryItem::StackDataWriteFunctor*, ItemFilter,
@@ -85,11 +125,15 @@ namespace rock_attachment_detach::native_mods
     {
         static const bool result = [] {
             const auto vtable = REL::Offset(kModifyModDataVtable).address();
+            const auto children = REL::Offset(kConnectChildrenVtable).address();
             const bool ok = bytesMatch(kGetLooseMod, kGetLooseModBytes) && bytesMatch(kWriteStacks, kWriteStacksBytes) &&
                 bytesMatch(kModifyModDataWrite, kModifyModDataWriteBytes) &&
-                *reinterpret_cast<const std::uintptr_t*>(vtable) == REL::Offset(kModifyModDataWrite).address();
+                *reinterpret_cast<const std::uintptr_t*>(vtable) == REL::Offset(kModifyModDataWrite).address() &&
+                bytesMatch(kTypedKeyword, kTypedKeywordBytes) && bytesMatch(kTargetKeywords, kTargetKeywordsBytes) &&
+                bytesMatch(kModFits, kModFitsBytes) &&
+                reinterpret_cast<const std::uintptr_t*>(children)[29] == REL::Offset(kConnectChildrenLoad).address();
             if (!ok) {
-                spdlog::error("Native mod calls do not match Fallout4VR.exe 1.2.72; detaching stays off");
+                spdlog::error("Native mod calls do not match Fallout4VR.exe 1.2.72; detaching and attaching stay off");
             }
             return ok;
         }();
@@ -104,23 +148,117 @@ namespace rock_attachment_detach::native_mods
         return reinterpret_cast<GetLooseMod>(REL::Offset(kGetLooseMod).address())(mod);
     }
 
+    RE::BGSKeyword* typedKeyword(const std::uint32_t type, const std::uint16_t index) noexcept
+    {
+        if (!available()) {
+            return nullptr;
+        }
+        return reinterpret_cast<TypedKeyword>(REL::Offset(kTypedKeyword).address())(type, index);
+    }
+
+    RE::BGSKeyword* attachPointOf(const RE::BGSMod::Attachment::Mod* mod) noexcept
+    {
+        return mod ? typedKeyword(kAttachPointKeyword, mod->attachPoint.keywordIndex) : nullptr;
+    }
+
+    std::span<const std::uint16_t> targetKeywordIndices(const RE::BGSMod::Attachment::Mod* mod) noexcept
+    {
+        if (!mod || !available()) {
+            return {};
+        }
+        const auto* keywords = reinterpret_cast<TargetKeywords>(REL::Offset(kTargetKeywords).address())(mod);
+        if (!keywords || !keywords->indices) {
+            return {};
+        }
+        return { keywords->indices, keywords->count };
+    }
+
+    bool modFits(const RE::BGSMod::Attachment::Mod* mod, RE::TESBoundObject* object, RE::ExtraDataList* extra) noexcept
+    {
+        if (!mod || !object || !extra || !available()) {
+            return false;
+        }
+        return reinterpret_cast<ModFits>(REL::Offset(kModFits).address())(mod, object, extra);
+    }
+
+    namespace
+    {
+        // One stack write of mod; attach or removal by the functor's flag.
+        bool writeStack(RE::PlayerCharacter* player, RE::TESObjectWEAP* weapon, const RE::BGSInventoryItem::Stack* stack,
+            RE::BGSMod::Attachment::Mod* mod, const bool attach) noexcept
+        {
+            if (!player || !weapon || !stack || !mod || !available()) {
+                return false;
+            }
+            bool success = true;
+            ModifyModData write{};
+            write.vtable = REL::Offset(kModifyModDataVtable).address();
+            write.mod = mod;
+            write.success = &success;
+            write.attach = attach;
+            if (attach) {
+                // Index 0, the rank every mod of a loaded instance carries.
+                write.attachIndex = 0;
+            }
+            ExactStack compare(stack);
+            reinterpret_cast<WriteStacks>(REL::Offset(kWriteStacks).address())(player, weapon, &compare,
+                reinterpret_cast<RE::BGSInventoryItem::StackDataWriteFunctor*>(&write),
+                [](RE::TESBoundObject* item, RE::TESBoundObject* object) { return item == object; }, false);
+            // The functor only runs on a matching stack; foundObject is its witness.
+            return success && write.foundObject == weapon;
+        }
+
+        void collectChildPoints(const RE::NiAVObject* object, const int depth, std::vector<std::string>& names)
+        {
+            if (!object || !names.empty()) {
+                return;
+            }
+            if (object->extra) {
+                const auto vtable = REL::Offset(kConnectChildrenVtable).address();
+                for (auto* extra : *object->extra) {
+                    if (!extra || *reinterpret_cast<const std::uintptr_t*>(extra) != vtable) {
+                        continue;
+                    }
+                    const auto* bytes = reinterpret_cast<const std::uint8_t*>(extra);
+                    const auto* points = *reinterpret_cast<const RE::BSFixedString* const*>(bytes + 0x18);
+                    const auto count = *reinterpret_cast<const std::uint32_t*>(bytes + 0x28);
+                    for (std::uint32_t i = 0; points && i < count && i < 16; ++i) {
+                        if (const char* name = points[i].c_str(); name && *name) {
+                            names.emplace_back(name);
+                        }
+                    }
+                    return;
+                }
+            }
+            const auto* node = depth > 0 ? const_cast<RE::NiAVObject*>(object)->IsNode() : nullptr;
+            if (!node) {
+                return;
+            }
+            for (const auto& child : node->children) {
+                collectChildPoints(child.get(), depth - 1, names);
+            }
+        }
+    }
+
     bool removeModFromStack(RE::PlayerCharacter* player, RE::TESObjectWEAP* weapon,
         const RE::BGSInventoryItem::Stack* stack, RE::BGSMod::Attachment::Mod* mod) noexcept
     {
-        if (!player || !weapon || !stack || !mod || !available()) {
-            return false;
+        return writeStack(player, weapon, stack, mod, false);
+    }
+
+    bool attachModToStack(RE::PlayerCharacter* player, RE::TESObjectWEAP* weapon,
+        const RE::BGSInventoryItem::Stack* stack, RE::BGSMod::Attachment::Mod* mod) noexcept
+    {
+        return writeStack(player, weapon, stack, mod, true);
+    }
+
+    std::vector<std::string> childConnectPoints(const RE::NiAVObject* root)
+    {
+        std::vector<std::string> names;
+        if (available()) {
+            collectChildPoints(root, 3, names);
         }
-        bool removed = true;
-        ModifyModData write{};
-        write.vtable = REL::Offset(kModifyModDataVtable).address();
-        write.mod = mod;
-        write.success = &removed;
-        ExactStack compare(stack);
-        reinterpret_cast<WriteStacks>(REL::Offset(kWriteStacks).address())(player, weapon, &compare,
-            reinterpret_cast<RE::BGSInventoryItem::StackDataWriteFunctor*>(&write),
-            [](RE::TESBoundObject* item, RE::TESBoundObject* object) { return item == object; }, false);
-        // The functor only runs on a matching stack; foundObject is its witness.
-        return removed && write.foundObject == weapon;
+        return names;
     }
 
     void notifyStacksChanged(RE::PlayerCharacter* player, RE::TESObjectWEAP* weapon) noexcept

@@ -2,6 +2,7 @@
 
 #include "AttachmentDetach.h"
 #include "NativeMods.h"
+#include "PartPresentation.h"
 
 #include <ROCK/Client.h>
 #include <ROCK/Core.h>
@@ -13,8 +14,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cctype>
 #include <optional>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace rock_attachment_detach
@@ -27,7 +31,19 @@ namespace rock_attachment_detach
         // A detached part reaches the support hand within this time, or stays
         // in the inventory.
         constexpr float kGrabWaitSeconds = 3.0f;
+        // A held part goes into the inventory within this time, or the attach
+        // is abandoned and the part stays where ROCK left it.
+        constexpr float kStashWaitSeconds = 3.0f;
         constexpr std::uint32_t kModCollectionFlag = 0x80;
+        // The held part's root within this distance of the slot it fits arms
+        // the trigger (game units, about 18 cm).
+        constexpr float kAttachReach = 14.0f;
+        // OpenVR's trigger button.
+        constexpr std::uint32_t kTriggerButton = 33;
+        // Fallout4.esm's muzzle and scope attach points (ap_gun_Muzzle,
+        // ap_gun_Scope): every part that goes into them shows its own model as
+        // a loose item. ROCK's classification adds mod-added attach points.
+        constexpr std::array<std::uint32_t, 2> kSeedSlots{ 0x0002249C, 0x00022499 };
 
         [[nodiscard]] bool detachableKind(const std::uint32_t kind) noexcept
         {
@@ -63,14 +79,19 @@ namespace rock_attachment_detach
         enum class Step : std::uint8_t
         {
             Idle,
-            // The weapon is back on its way to the firing hand and the part to
-            // the support hand; each finishes on its own.
+            // Attach: ROCK puts the held part into the inventory.
+            Stashing,
+            // The weapon is back on its way to the firing hand and, after a
+            // detach, the part to the support hand; each finishes on its own.
             Delivering,
         };
 
+        // One detach or attach, from the press to the weapon back in hand.
         struct Detach
         {
             Step step{ Step::Idle };
+            std::uint64_t stashCommand{ 0 };
+            float stashWaitSeconds{ 0.0f };
             api::Hand firingHand{ api::Hand::None };
             api::Hand supportHand{ api::Hand::None };
             std::uint32_t weapon{ 0 };
@@ -95,6 +116,30 @@ namespace rock_attachment_detach
             bool conflictReported{ false };
         };
 
+        // The part a hand holds, refreshed when the reference or the gun changes.
+        struct HeldPart
+        {
+            std::uint32_t reference{ 0 };
+            std::uint64_t weaponGeneration{ 0 };
+            api::Hand hand{ api::Hand::None };
+            std::uint32_t looseMod{ 0 };
+            // The part that goes on the gun in hand; 0 when none fits.
+            std::uint32_t mod{ 0 };
+            presentation::Label label{};
+            // The gun's connect point nodes the part plugs into ("P-Muzzle").
+            std::vector<std::string> slotNodes;
+            bool slotMissingReported{ false };
+        };
+
+        // The trigger of the hand holding a part that fits, while it is armed.
+        struct AttachTrigger
+        {
+            api::Hand hand{ api::Hand::None };
+            bool reserved{ false };
+            // Released since arming; only a fresh press attaches.
+            bool released{ false };
+        };
+
         struct Runtime
         {
             api::Client client;
@@ -105,8 +150,17 @@ namespace rock_attachment_detach
             const api::weaponparts::Api* parts{};
             std::uint64_t frameCallback{ 0 };
             bool bindFailureReported{ false };
-            // Every weapon object mod with its own model -> its loose mod.
+            // Every weapon object mod with its own model -> its loose mod, its
+            // attach point keyword, and the reverse map.
             std::unordered_map<std::uint32_t, std::uint32_t> looseModOf;
+            std::unordered_map<std::uint32_t, std::uint32_t> slotOf;
+            std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> modsOfLoose;
+            // The catalog's object mods in load order.
+            std::vector<std::uint32_t> catalogOrder;
+            // Attach points whose parts show their model and can be attached.
+            std::unordered_set<std::uint32_t> partSlots;
+            // Object mod -> the name of the gun it belongs to ("" when unknown).
+            std::unordered_map<std::uint32_t, std::string> weaponNameOf;
             // The muzzle and scope parts learned from ROCK's classification: one
             // loose item model per loose mod, kept in the co-save so parts in the
             // world show their model from the first frame after a load.
@@ -119,6 +173,8 @@ namespace rock_attachment_detach
             std::uint64_t targetedGeneration{ 0 };
             // The last grip whose wait for the lease was logged.
             std::uint64_t blockedGrip{ 0 };
+            HeldPart held{};
+            AttachTrigger trigger{};
         };
 
         Runtime s_runtime;
@@ -144,8 +200,11 @@ namespace rock_attachment_detach
                 }
                 const char* model = static_cast<const RE::TESModel*>(mod)->model.c_str();
                 auto* loose = model && *model ? native_mods::looseModOf(mod) : nullptr;
-                if (loose) {
-                    s_runtime.looseModOf.emplace(mod->GetFormID(), loose->GetFormID());
+                if (loose && s_runtime.looseModOf.emplace(mod->GetFormID(), loose->GetFormID()).second) {
+                    const auto* slot = native_mods::attachPointOf(mod);
+                    s_runtime.slotOf.emplace(mod->GetFormID(), slot ? slot->GetFormID() : 0);
+                    s_runtime.modsOfLoose[loose->GetFormID()].push_back(mod->GetFormID());
+                    s_runtime.catalogOrder.push_back(mod->GetFormID());
                 }
             }
             spdlog::info("Weapon parts with a model and a loose mod: {}", s_runtime.looseModOf.size());
@@ -185,6 +244,36 @@ namespace rock_attachment_detach
             entry.modelFormId = mod;
             s_runtime.models.push_back(entry);
             s_runtime.modelsChanged = true;
+        }
+
+        // Every part of the attach point slot shows its model as a loose item
+        // (the first of a shared loose mod in load order) and can be attached.
+        void learnSlot(const std::uint32_t slot) noexcept
+        {
+            if (!slot || !s_runtime.partSlots.insert(slot).second) {
+                return;
+            }
+            const auto before = s_runtime.models.size();
+            for (const auto mod : s_runtime.catalogOrder) {
+                if (s_runtime.slotOf[mod] == slot) {
+                    learn(mod);
+                }
+            }
+            spdlog::info("Attach point {:08X}: {} more loose parts show their model", slot,
+                s_runtime.models.size() - before);
+        }
+
+        // The models of the vanilla muzzle and scope parts, before anything
+        // was learned from a gun or the co-save.
+        void seedModels() noexcept
+        {
+            s_runtime.models.clear();
+            s_runtime.modelIndex.clear();
+            s_runtime.partSlots.clear();
+            s_runtime.modelsChanged = true;
+            for (const auto slot : kSeedSlots) {
+                learnSlot(slot);
+            }
         }
 
         // The loose mod of mod shows mod: a detach, or a part from the co-save.
@@ -236,6 +325,7 @@ namespace rock_attachment_detach
             std::uint16_t uniqueId{ 0 };
         };
 
+        // mod 0: the equipped stack, whatever it carries.
         [[nodiscard]] std::optional<StackIdentity> equippedStackWith(RE::PlayerCharacter& player,
             const RE::TESObjectWEAP* weapon, const std::uint32_t mod)
         {
@@ -249,7 +339,7 @@ namespace rock_attachment_detach
                         continue;
                     }
                     auto mods = modsOf(*stack);
-                    if (std::ranges::binary_search(mods, mod)) {
+                    if (!mod || std::ranges::binary_search(mods, mod)) {
                         return StackIdentity{ std::move(mods), uniqueIdOf(*stack) };
                     }
                 }
@@ -302,6 +392,44 @@ namespace rock_attachment_detach
                     if (!best || mods.size() > bestSize) {
                         best = index;
                         bestSize = mods.size();
+                    }
+                }
+                break;
+            }
+            return best;
+        }
+
+        // After an attach: the unworn copy that carries mod, its other mods
+        // from the recorded ones (the write drops the part it replaced and any
+        // part that only that one held); the largest such set.
+        struct FoundStack
+        {
+            std::uint32_t index{ 0 };
+            std::vector<std::uint32_t> mods;
+        };
+
+        [[nodiscard]] std::optional<FoundStack> attachedStack(RE::PlayerCharacter& player, const RE::TESObjectWEAP* weapon,
+            const StackIdentity& identity, const std::uint32_t mod)
+        {
+            const RE::BSAutoReadLock lock{ player.inventoryList->rwLock };
+            std::optional<FoundStack> best{};
+            for (auto& item : player.inventoryList->data) {
+                if (item.object != weapon) {
+                    continue;
+                }
+                std::uint32_t index = 0;
+                for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++index) {
+                    if (stack->GetCount() <= 0 || stack->IsEquipped()) {
+                        continue;
+                    }
+                    auto mods = modsOf(*stack);
+                    if (!std::ranges::binary_search(mods, mod)) {
+                        continue;
+                    }
+                    const bool fromRecorded = std::ranges::all_of(mods,
+                        [&](const std::uint32_t m) { return m == mod || std::ranges::binary_search(identity.mods, m); });
+                    if (fromRecorded && (!best || mods.size() > best->mods.size())) {
+                        best = FoundStack{ index, std::move(mods) };
                     }
                 }
                 break;
@@ -466,6 +594,406 @@ namespace rock_attachment_detach
             }
         }
 
+        [[nodiscard]] std::string lowered(std::string_view text)
+        {
+            std::string out(text);
+            std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return out;
+        }
+
+        // The gun a part belongs to: the named weapon with all of the part's
+        // target keywords that the most weapon forms share (the base gun over
+        // a unique variant), then the lowest form ID. Cached per object mod.
+        const std::string& weaponNameFor(const std::uint32_t modId)
+        {
+            auto [entry, inserted] = s_runtime.weaponNameOf.try_emplace(modId);
+            if (!inserted) {
+                return entry->second;
+            }
+            auto* mod = RE::TESForm::GetFormByID<RE::BGSMod::Attachment::Mod>(modId);
+            std::vector<RE::BGSKeyword*> keywords;
+            for (const auto index : native_mods::targetKeywordIndices(mod)) {
+                if (auto* keyword = native_mods::typedKeyword(native_mods::kModAssociationKeyword, index)) {
+                    keywords.push_back(keyword);
+                }
+            }
+            auto* data = RE::TESDataHandler::GetSingleton();
+            if (keywords.empty() || !data) {
+                return entry->second;
+            }
+            struct Count
+            {
+                std::uint32_t forms{ 0 };
+                std::uint32_t firstFormId{ 0 };
+            };
+            std::unordered_map<std::string, Count> counts;
+            for (auto* weapon : data->GetFormArray<RE::TESObjectWEAP>()) {
+                if (!weapon || !std::ranges::all_of(keywords, [&](auto* k) { return weapon->HasKeyword(k); })) {
+                    continue;
+                }
+                const auto name = RE::TESFullName::GetFullName(*weapon, false);
+                if (name.empty()) {
+                    continue;
+                }
+                auto& count = counts[std::string(name)];
+                if (count.forms++ == 0) {
+                    count.firstFormId = weapon->GetFormID();
+                }
+            }
+            const auto best = std::ranges::max_element(counts, [](const auto& a, const auto& b) {
+                return a.second.forms != b.second.forms ? a.second.forms < b.second.forms
+                                                        : a.second.firstFormId > b.second.firstFormId;
+            });
+            if (best != counts.end()) {
+                entry->second = best->first;
+            }
+            return entry->second;
+        }
+
+        [[nodiscard]] RE::NiAVObject* findNamed(RE::NiAVObject* object, const std::string_view name, const int depth)
+        {
+            if (!object) {
+                return nullptr;
+            }
+            if (const char* own = object->name.c_str(); own && name == own) {
+                return object;
+            }
+            auto* node = depth > 0 ? object->IsNode() : nullptr;
+            if (!node) {
+                return nullptr;
+            }
+            for (const auto& child : node->children) {
+                if (auto* found = findNamed(child.get(), name, depth - 1)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        }
+
+        void releaseAttachTrigger() noexcept
+        {
+            auto& trigger = s_runtime.trigger;
+            if (trigger.reserved) {
+                static_cast<void>(s_runtime.input->clearHandInputSuppression(s_runtime.client.owner(), trigger.hand));
+            }
+            trigger = {};
+        }
+
+        // The part the reference is, for the gun in hand: its label, the part
+        // that fits (the model the loose mod shows first), and its slot nodes.
+        void describeHeldPart(HeldPart& held, RE::TESObjectREFR& reference, const api::weapon::WeaponState& state,
+            const bool weaponReady)
+        {
+            const auto candidates = s_runtime.modsOfLoose.find(held.looseMod);
+            std::vector<std::uint32_t> parts;
+            if (candidates != s_runtime.modsOfLoose.end()) {
+                const auto shown = s_runtime.modelIndex.find(held.looseMod);
+                if (shown != s_runtime.modelIndex.end()) {
+                    parts.push_back(s_runtime.models[shown->second].modelFormId);
+                }
+                for (const auto mod : candidates->second) {
+                    if (s_runtime.partSlots.contains(s_runtime.slotOf[mod]) && std::ranges::find(parts, mod) == parts.end()) {
+                        parts.push_back(mod);
+                    }
+                }
+            }
+            if (parts.empty()) {
+                return;
+            }
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            auto* weapon = RE::TESForm::GetFormByID<RE::TESObjectWEAP>(state.weaponFormId);
+            if (weaponReady && player && player->inventoryList && weapon) {
+                const RE::BSAutoReadLock lock{ player->inventoryList->rwLock };
+                for (auto& item : player->inventoryList->data) {
+                    if (item.object != weapon) {
+                        continue;
+                    }
+                    for (auto* stack = item.stackData.get(); stack && !held.mod; stack = stack->nextStack.get()) {
+                        if (!stack->IsEquipped()) {
+                            continue;
+                        }
+                        for (const auto mod : parts) {
+                            if (native_mods::modFits(RE::TESForm::GetFormByID<RE::BGSMod::Attachment::Mod>(mod), weapon,
+                                    stack->extra.get())) {
+                                held.mod = mod;
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            auto* loose = RE::TESForm::GetFormByID(held.looseMod);
+            held.label.part = loose ? std::string(RE::TESFullName::GetFullName(*loose, false)) : std::string{};
+            held.label.weapon = held.mod && weapon ? std::string(RE::TESFullName::GetFullName(*weapon, false))
+                                                   : weaponNameFor(parts.front());
+            if (!held.label.weapon.empty() &&
+                lowered(held.label.part).find(lowered(held.label.weapon)) != std::string::npos) {
+                held.label.weapon.clear();
+            }
+            for (const auto& point : native_mods::childConnectPoints(reference.Get3D())) {
+                if (point.size() > 2 && point.starts_with("C-")) {
+                    held.slotNodes.push_back("P-" + point.substr(2));
+                }
+            }
+            std::string slots;
+            for (const auto& name : held.slotNodes) {
+                slots += (slots.empty() ? "" : ",") + name;
+            }
+            spdlog::info("Holding {:08X} ({}, loose mod {:08X}) in the {} hand: {} on {:08X}, slots {}", held.reference,
+                held.label.part, held.looseMod, handName(held.hand),
+                held.mod ? fmt::format("part {:08X} fits", held.mod) : std::string("no part fits"), state.weaponFormId,
+                slots.empty() ? std::string("none") : slots);
+        }
+
+        // The press on a held part: ROCK puts it into the inventory first, so
+        // the engine attaches a part the player owns and nothing is duplicated.
+        void beginAttach(const api::weapon::WeaponState& state, const api::core::Snapshot& snapshot) noexcept
+        {
+            const auto& held = s_runtime.held;
+            api::grab::HeldInventoryStashRequest request{};
+            request.hand = held.hand;
+            request.targetFormId = held.reference;
+            request.worldGeneration = snapshot.sample.worldGeneration;
+            request.skeletonGeneration = snapshot.sample.skeletonGeneration;
+            request.providerGeneration = snapshot.sample.providerGeneration;
+            auto& job = s_runtime.detach;
+            job = {};
+            const auto status = s_runtime.grab->requestHeldInventoryStash(s_runtime.client.owner(), &request, &job.stashCommand);
+            if (status != api::Status::Ok && status != api::Status::RequestQueued) {
+                job = {};
+                spdlog::warn("ROCK refused to stash {:08X} for the attach (status {}); it stays in the hand",
+                    held.reference, static_cast<std::uint32_t>(status));
+                return;
+            }
+            job.step = Step::Stashing;
+            job.firingHand = state.firingHand;
+            job.supportHand = held.hand;
+            job.weapon = state.weaponFormId;
+            job.mod = held.mod;
+            job.looseMod = held.looseMod;
+            spdlog::info("Attach {:08X} (loose mod {:08X}) to {:08X}: stashing {:08X} from the {} hand", held.mod,
+                held.looseMod, state.weaponFormId, held.reference, handName(held.hand));
+            releaseAttachTrigger();
+            presentation::hide();
+            s_runtime.held = {};
+        }
+
+        // The part is in the inventory: take the weapon out of the firing hand,
+        // attach the part to that exact stack, return the parts it replaced,
+        // and equip the weapon back into the same hand.
+        void finishAttach() noexcept
+        {
+            auto& job = s_runtime.detach;
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            auto* weapon = RE::TESForm::GetFormByID<RE::TESObjectWEAP>(job.weapon);
+            auto* mod = RE::TESForm::GetFormByID<RE::BGSMod::Attachment::Mod>(job.mod);
+            auto* loose = RE::TESForm::GetFormByID<RE::TESObjectMISC>(job.looseMod);
+            if (!player || !player->inventoryList || !weapon || !mod || !loose || player->GetInventoryObjectCount(loose) == 0) {
+                spdlog::warn("Attach of {:08X} skipped: the part did not reach the inventory", job.mod);
+                job = {};
+                return;
+            }
+            const auto identity = equippedStackWith(*player, weapon, 0);
+            if (!identity) {
+                spdlog::warn("Attach of {:08X} skipped: {:08X} is no longer equipped; the part stays in the inventory",
+                    job.mod, job.weapon);
+                job = {};
+                return;
+            }
+            const auto unequip = s_runtime.weapon->unequipWeapon(s_runtime.client.owner(), 0, job.weapon);
+            if (unequip != api::Status::Ok) {
+                spdlog::warn("Attach of {:08X} skipped: ROCK refused to unequip {:08X} (status {}); the part stays in "
+                             "the inventory",
+                    job.mod, job.weapon, static_cast<std::uint32_t>(unequip));
+                job = {};
+                return;
+            }
+            const auto* stack = unwornStackLike(*player, weapon, *identity);
+            if (!stack) {
+                spdlog::warn("Attach of {:08X}: the unequipped {:08X} stack was not found; both stay in the inventory",
+                    job.mod, job.weapon);
+                job = {};
+                return;
+            }
+            const auto unchangedIndex = stackIndexOf(*player, weapon, stack);
+            const bool attached = native_mods::attachModToStack(player, weapon, stack, mod);
+            native_mods::notifyStacksChanged(player, weapon);
+            const auto changed = attached ? attachedStack(*player, weapon, *identity, job.mod) : std::nullopt;
+            std::uint32_t returned = 0;
+            if (changed) {
+                RE::TESObjectREFR::RemoveItemData removal(loose, 1);
+                static_cast<void>(player->RemoveItem(removal));
+                // The workbench gives back the loose mod of every part it took off.
+                for (const auto old : identity->mods) {
+                    if (std::ranges::binary_search(changed->mods, old)) {
+                        continue;
+                    }
+                    const auto oldLoose = s_runtime.looseModOf.find(old);
+                    auto* oldMod = RE::TESForm::GetFormByID<RE::BGSMod::Attachment::Mod>(old);
+                    auto* oldItem = oldLoose != s_runtime.looseModOf.end()
+                        ? RE::TESForm::GetFormByID<RE::TESObjectMISC>(oldLoose->second)
+                        : native_mods::looseModOf(oldMod);
+                    if (oldItem) {
+                        player->AddObjectToContainer(oldItem, nullptr, 1, nullptr, RE::ITEM_REMOVE_REASON::kNone);
+                        ++returned;
+                    }
+                }
+            }
+            const auto index = changed ? std::optional<std::uint32_t>(changed->index) : unchangedIndex;
+            spdlog::info("Attach {:08X} ({} mods) to {:08X}: attached={} found={} returned {} parts, stackIndex={}", job.mod,
+                identity->mods.size(), job.weapon, attached, changed.has_value(), returned,
+                index ? static_cast<int>(*index) : -1);
+            job.step = Step::Delivering;
+            if (index) {
+                requestEquip(job, *index);
+            } else {
+                job.equipDone = true;
+                spdlog::warn("Attach of {:08X}: the {:08X} stack was not found; it stays in the inventory", job.mod,
+                    job.weapon);
+            }
+        }
+
+        void pollStash(const api::core::Snapshot& snapshot) noexcept
+        {
+            auto& job = s_runtime.detach;
+            if (std::isfinite(snapshot.deltaSeconds) && snapshot.deltaSeconds > 0.0f) {
+                job.stashWaitSeconds += snapshot.deltaSeconds;
+            }
+            api::grab::InteractionCommandResult result{};
+            const auto status = s_runtime.grab->getInteractionCommandResult(s_runtime.client.owner(), job.stashCommand, &result);
+            using State = api::grab::InteractionCommandState;
+            if (status == api::Status::Ok && result.state == State::Queued && job.stashWaitSeconds < kStashWaitSeconds) {
+                return;
+            }
+            if (status == api::Status::Ok && result.state == State::Succeeded) {
+                finishAttach();
+                return;
+            }
+            spdlog::warn("Stash of loose mod {:08X} for the attach ended: status {} state {} failure {}; nothing attached",
+                job.looseMod, static_cast<std::uint32_t>(status), static_cast<std::uint32_t>(result.state),
+                static_cast<std::uint32_t>(result.failure));
+            job = {};
+        }
+
+        // A hand holding a muzzle or scope part: the label follows it; when it
+        // fits the gun in the other hand, the slot is marked and, with the part
+        // at the slot, that hand's trigger attaches it.
+        void watchHeldPart(const api::core::Snapshot& snapshot) noexcept
+        {
+            const auto owner = s_runtime.client.owner();
+            api::weapon::WeaponState state{};
+            using Flag = api::weapon::WeaponStateFlag;
+            constexpr auto ready = static_cast<std::uint32_t>(Flag::Valid) |
+                static_cast<std::uint32_t>(Flag::WeaponEquipped) | static_cast<std::uint32_t>(Flag::WeaponPresent) |
+                static_cast<std::uint32_t>(Flag::WeaponDrawn) |
+                static_cast<std::uint32_t>(Flag::HandPoseHandoffComplete);
+            constexpr auto pending =
+                static_cast<std::uint32_t>(Flag::IdentityPending) | static_cast<std::uint32_t>(Flag::DrawPending);
+            const bool weaponReady = s_runtime.weapon->getWeaponState(owner, 0, &state) == api::Status::Ok &&
+                (state.flags & ready) == ready && (state.flags & pending) == 0 && state.firingHand != api::Hand::None;
+
+            // The hand opposite the firing hand first; with no gun, either hand.
+            const auto other = state.firingHand == api::Hand::Left ? api::Hand::Right : api::Hand::Left;
+            api::grab::HeldObjectPose pose{};
+            api::Hand heldHand = api::Hand::None;
+            RE::TESObjectREFR* reference = nullptr;
+            for (const auto hand : { other, other == api::Hand::Left ? api::Hand::Right : api::Hand::Left }) {
+                if (hand == state.firingHand && weaponReady) {
+                    continue;
+                }
+                api::grab::HeldObjectPose candidate{};
+                if (s_runtime.grab->getHeldObjectPose(owner, hand, &candidate) != api::Status::Ok ||
+                    !candidate.referenceFormId) {
+                    continue;
+                }
+                auto* ref = RE::TESForm::GetFormByID<RE::TESObjectREFR>(candidate.referenceFormId);
+                const auto* base = ref ? ref->GetObjectReference() : nullptr;
+                if (base && s_runtime.modsOfLoose.contains(base->GetFormID())) {
+                    pose = candidate;
+                    heldHand = hand;
+                    reference = ref;
+                    break;
+                }
+            }
+            auto& held = s_runtime.held;
+            if (!reference) {
+                if (held.reference) {
+                    presentation::hide();
+                    held = {};
+                }
+                releaseAttachTrigger();
+                return;
+            }
+            const auto generation = weaponReady ? state.weaponGenerationKey : 0;
+            if (held.reference != pose.referenceFormId || held.weaponGeneration != generation || held.hand != heldHand) {
+                held = {};
+                held.reference = pose.referenceFormId;
+                held.weaponGeneration = generation;
+                held.hand = heldHand;
+                held.looseMod = reference->GetObjectReference()->GetFormID();
+                describeHeldPart(held, *reference, state, weaponReady);
+                releaseAttachTrigger();
+            }
+            if (held.label.part.empty()) {
+                presentation::hide();
+                releaseAttachTrigger();
+                return;
+            }
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            const auto* hmd = player ? player->vrNodes.hmdNode : nullptr;
+            held.label.anchor = { pose.rootWorld.translate[0], pose.rootWorld.translate[1], pose.rootWorld.translate[2] };
+            if (hmd) {
+                held.label.viewer = { hmd->world.translate.x, hmd->world.translate.y, hmd->world.translate.z };
+            }
+            std::optional<presentation::Point> slot{};
+            if (held.mod && weaponReady && player && player->vrNodes.equippedWeaponNode) {
+                for (const auto& name : held.slotNodes) {
+                    if (const auto* node = findNamed(player->vrNodes.equippedWeaponNode, name, 12)) {
+                        slot = presentation::Point{ node->world.translate.x, node->world.translate.y, node->world.translate.z };
+                        break;
+                    }
+                }
+                if (!slot && !held.slotMissingReported) {
+                    held.slotMissingReported = true;
+                    spdlog::info("Part {:08X} fits {:08X} but none of its slot nodes is on the gun", held.mod,
+                        state.weaponFormId);
+                }
+            }
+            presentation::show(held.label, slot);
+
+            const auto dx = slot ? slot->x - held.label.anchor.x : 0.0f;
+            const auto dy = slot ? slot->y - held.label.anchor.y : 0.0f;
+            const auto dz = slot ? slot->z - held.label.anchor.z : 0.0f;
+            const bool armed = slot && dx * dx + dy * dy + dz * dz <= kAttachReach * kAttachReach;
+            auto& trigger = s_runtime.trigger;
+            if (!armed || trigger.hand != held.hand) {
+                releaseAttachTrigger();
+            }
+            if (!armed) {
+                return;
+            }
+            // While armed, the trigger is this addon's: a held trigger reaches
+            // neither the game nor ROCK.
+            api::input::HandInputSuppressionRequest suppression{};
+            suppression.hand = held.hand;
+            suppression.flags = static_cast<std::uint32_t>(api::input::HandInputSuppressionFlag::ReserveButtonChord);
+            suppression.leaseFrames = 2;
+            suppression.chordButtons[held.hand == api::Hand::Left ? 0 : 1] = 1ull << kTriggerButton;
+            trigger.hand = held.hand;
+            trigger.reserved = s_runtime.input->setHandInputSuppression(owner, &suppression) == api::Status::Ok;
+            api::input::RawWandButtonState button{};
+            if (s_runtime.input->getRawWandButtonState(owner, held.hand, kTriggerButton, &button) != api::Status::Ok ||
+                !button.available) {
+                return;
+            }
+            if (!button.held) {
+                trigger.released = true;
+            } else if (trigger.released) {
+                beginAttach(state, snapshot);
+            }
+        }
+
         // The detachable parts of the slot-0 weapon become AttachOnly targets of
         // this owner: the support hand may hold them even where ROCK otherwise
         // allows only authored support grips, the grip does not steer the
@@ -517,6 +1045,7 @@ namespace rock_attachment_detach
                     b.max.x, b.max.y, b.max.z, skipped ? skipped : "target");
                 if (s_runtime.looseModOf.contains(detail.omodFormId)) {
                     learn(detail.omodFormId);
+                    learnSlot(s_runtime.slotOf[detail.omodFormId]);
                 }
                 if (skipped) {
                     continue;
@@ -631,12 +1160,19 @@ namespace rock_attachment_detach
                 if (!snapshot->providerReady || !snapshot->frikSkeletonReady || snapshot->menuBlocking ||
                     snapshot->configBlocking) {
                     releaseLease();
+                    releaseAttachTrigger();
+                    presentation::hide();
+                    s_runtime.held = {};
                     return;
+                }
+                if (s_runtime.detach.step == Step::Stashing) {
+                    pollStash(*snapshot);
                 }
                 pollDetach(*snapshot);
                 maintainTargets();
                 if (s_runtime.detach.step == Step::Idle) {
                     watchSupportGrip(*snapshot);
+                    watchHeldPart(*snapshot);
                 }
             } catch (...) {
                 spdlog::error("Attachment detach frame failed");
@@ -731,9 +1267,7 @@ namespace rock_attachment_detach
 
         void F4SEAPI onRevert(const F4SE::SerializationInterface*)
         {
-            s_runtime.models.clear();
-            s_runtime.modelIndex.clear();
-            s_runtime.modelsChanged = true;
+            seedModels();
         }
 
         void F4SEAPI onLoad(const F4SE::SerializationInterface* serialization)
@@ -752,6 +1286,7 @@ namespace rock_attachment_detach
                     }
                     if (const auto resolved = serialization->ResolveFormID(mod)) {
                         preferModel(*resolved);
+                        learnSlot(s_runtime.slotOf[*resolved]);
                     }
                 }
             }
@@ -769,6 +1304,7 @@ namespace rock_attachment_detach
             }
             if (s_runtime.looseModOf.empty()) {
                 buildCatalog();
+                seedModels();
             }
             bindRock();
             registerModels();
@@ -794,6 +1330,9 @@ namespace rock_attachment_detach
     {
         s_runtime.detach = {};
         s_runtime.lease = {};
+        s_runtime.held = {};
+        s_runtime.trigger = {};
         s_runtime.targetedGeneration = 0;
+        presentation::hide();
     }
 }
