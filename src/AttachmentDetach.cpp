@@ -651,26 +651,6 @@ namespace rock_attachment_detach
             return entry->second;
         }
 
-        [[nodiscard]] RE::NiAVObject* findNamed(RE::NiAVObject* object, const std::string_view name, const int depth)
-        {
-            if (!object) {
-                return nullptr;
-            }
-            if (const char* own = object->name.c_str(); own && name == own) {
-                return object;
-            }
-            auto* node = depth > 0 ? object->IsNode() : nullptr;
-            if (!node) {
-                return nullptr;
-            }
-            for (const auto& child : node->children) {
-                if (auto* found = findNamed(child.get(), name, depth - 1)) {
-                    return found;
-                }
-            }
-            return nullptr;
-        }
-
         void releaseAttachTrigger() noexcept
         {
             auto& trigger = s_runtime.trigger;
@@ -950,8 +930,8 @@ namespace rock_attachment_detach
             std::optional<presentation::Point> slot{};
             if (held.mod && weaponReady && player && player->vrNodes.equippedWeaponNode) {
                 for (const auto& name : held.slotNodes) {
-                    if (const auto* node = findNamed(player->vrNodes.equippedWeaponNode, name, 12)) {
-                        slot = presentation::Point{ node->world.translate.x, node->world.translate.y, node->world.translate.z };
+                    if (const auto point = native_mods::connectPointWorld(player->vrNodes.equippedWeaponNode, name)) {
+                        slot = presentation::Point{ point->x, point->y, point->z };
                         break;
                     }
                 }

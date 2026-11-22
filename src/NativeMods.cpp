@@ -42,6 +42,12 @@ namespace rock_attachment_detach::native_mods
         // - BSConnectPoint::Children (vtable 142E823B8; factory 141DEF090 and
         //   LoadBinary 141DEEE40, slot 29): BSTArray<BSFixedString> of point names
         //   at +0x18 (count at +0x28), skinned flag at +0x30.
+        // - BSConnectPoint::Parents (vtable 142E82538; factory 141DEFEC0 and
+        //   LoadBinary 141DEFB60, slot 29): BSTArray of point pointers at +0x18
+        //   (count at +0x28). Each point (0x38 bytes, refcount at +0x00, read by
+        //   141DEF420): parent node name +0x08 (empty: the node carrying the
+        //   extra data), point name +0x10, rotation (w, x, y, z) +0x18,
+        //   translation +0x28, scale +0x34.
         constexpr std::uintptr_t kGetLooseMod = 0x2D7BA0;
         constexpr std::uintptr_t kWriteStacks = 0x3E3700;
         constexpr std::uintptr_t kModifyModDataVtable = 0x2D45A88;
@@ -51,6 +57,8 @@ namespace rock_attachment_detach::native_mods
         constexpr std::uintptr_t kModFits = 0x2D7940;
         constexpr std::uintptr_t kConnectChildrenVtable = 0x2E823B8;
         constexpr std::uintptr_t kConnectChildrenLoad = 0x1DEEE40;
+        constexpr std::uintptr_t kConnectParentsVtable = 0x2E82538;
+        constexpr std::uintptr_t kConnectParentsLoad = 0x1DEFB60;
 
         constexpr auto kGetLooseModBytes = std::to_array<std::uint8_t>({ 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48,
             0x8B, 0xD9, 0x48, 0x8B, 0xD1, 0x48, 0x8D, 0x4C, 0x24, 0x30, 0x45, 0x33, 0xC0 });
@@ -131,7 +139,9 @@ namespace rock_attachment_detach::native_mods
                 *reinterpret_cast<const std::uintptr_t*>(vtable) == REL::Offset(kModifyModDataWrite).address() &&
                 bytesMatch(kTypedKeyword, kTypedKeywordBytes) && bytesMatch(kTargetKeywords, kTargetKeywordsBytes) &&
                 bytesMatch(kModFits, kModFitsBytes) &&
-                reinterpret_cast<const std::uintptr_t*>(children)[29] == REL::Offset(kConnectChildrenLoad).address();
+                reinterpret_cast<const std::uintptr_t*>(children)[29] == REL::Offset(kConnectChildrenLoad).address() &&
+                reinterpret_cast<const std::uintptr_t*>(REL::Offset(kConnectParentsVtable).address())[29] ==
+                    REL::Offset(kConnectParentsLoad).address();
             if (!ok) {
                 spdlog::error("Native mod calls do not match Fallout4VR.exe 1.2.72; detaching and attaching stay off");
             }
@@ -250,6 +260,100 @@ namespace rock_attachment_detach::native_mods
         const RE::BGSInventoryItem::Stack* stack, RE::BGSMod::Attachment::Mod* mod) noexcept
     {
         return writeStack(player, weapon, stack, mod, true);
+    }
+
+    namespace
+    {
+        [[nodiscard]] RE::NiAVObject* findNamed(RE::NiAVObject* object, const std::string_view name, const int depth)
+        {
+            if (!object) {
+                return nullptr;
+            }
+            if (const char* own = object->name.c_str(); own && name == own) {
+                return object;
+            }
+            auto* node = depth > 0 ? object->IsNode() : nullptr;
+            if (!node) {
+                return nullptr;
+            }
+            for (const auto& child : node->children) {
+                if (auto* found = findNamed(child.get(), name, depth - 1)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        }
+
+        struct ParentPoint
+        {
+            std::uint32_t refCount;
+            std::uint32_t pad;
+            RE::BSFixedString parent;
+            RE::BSFixedString name;
+            float rotation[4];
+            float translation[3];
+            float scale;
+        };
+        static_assert(offsetof(ParentPoint, parent) == 0x08);
+        static_assert(offsetof(ParentPoint, name) == 0x10);
+        static_assert(offsetof(ParentPoint, rotation) == 0x18);
+        static_assert(offsetof(ParentPoint, translation) == 0x28);
+        static_assert(offsetof(ParentPoint, scale) == 0x34);
+        static_assert(sizeof(ParentPoint) == 0x38);
+
+        [[nodiscard]] std::optional<RE::NiPoint3> parentPointWorld(RE::NiAVObject* object, const std::string_view name,
+            const int depth)
+        {
+            if (!object) {
+                return std::nullopt;
+            }
+            if (object->extra) {
+                const auto vtable = REL::Offset(kConnectParentsVtable).address();
+                for (auto* extra : *object->extra) {
+                    if (!extra || *reinterpret_cast<const std::uintptr_t*>(extra) != vtable) {
+                        continue;
+                    }
+                    const auto* bytes = reinterpret_cast<const std::uint8_t*>(extra);
+                    const auto* points = *reinterpret_cast<const ParentPoint* const* const*>(bytes + 0x18);
+                    const auto count = *reinterpret_cast<const std::uint32_t*>(bytes + 0x28);
+                    for (std::uint32_t i = 0; points && i < count && i < 64; ++i) {
+                        const auto* point = points[i];
+                        const char* pointName = point ? point->name.c_str() : nullptr;
+                        if (!pointName || name != pointName) {
+                            continue;
+                        }
+                        const char* parentName = point->parent.c_str();
+                        auto* parent = parentName && *parentName ? findNamed(object, parentName, 8) : object;
+                        if (!parent) {
+                            continue;
+                        }
+                        const RE::NiPoint3 local{ point->translation[0], point->translation[1], point->translation[2] };
+                        return parent->world.translate + parent->world.rotate * (local * parent->world.scale);
+                    }
+                }
+            }
+            auto* node = depth > 0 ? object->IsNode() : nullptr;
+            if (!node) {
+                return std::nullopt;
+            }
+            for (const auto& child : node->children) {
+                if (auto found = parentPointWorld(child.get(), name, depth - 1)) {
+                    return found;
+                }
+            }
+            return std::nullopt;
+        }
+    }
+
+    std::optional<RE::NiPoint3> connectPointWorld(RE::NiAVObject* gun, const std::string_view name)
+    {
+        if (!gun || !available()) {
+            return std::nullopt;
+        }
+        if (const auto* node = findNamed(gun, name, 12)) {
+            return node->world.translate;
+        }
+        return parentPointWorld(gun, name, 12);
     }
 
     std::vector<std::string> childConnectPoints(const RE::NiAVObject* root)
