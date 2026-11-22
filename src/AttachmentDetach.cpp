@@ -12,10 +12,8 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <optional>
-#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -30,36 +28,6 @@ namespace rock_attachment_detach
         // in the inventory.
         constexpr float kGrabWaitSeconds = 3.0f;
         constexpr std::uint32_t kModCollectionFlag = 0x80;
-
-        // The detachable slots, by the attach point's editor ID: muzzle devices
-        // and scopes or sights. A "...Display" attach point is the workbench
-        // display node, never a part.
-        [[nodiscard]] bool containsAny(std::string_view text, std::initializer_list<std::string_view> words) noexcept
-        {
-            const auto lower = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
-            for (const auto word : words) {
-                const auto found = std::search(text.begin(), text.end(), word.begin(), word.end(),
-                    [&](char a, char b) { return lower(a) == b; });
-                if (found != text.end()) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        [[nodiscard]] bool detachableAttachPoint(const RE::BGSMod::Attachment::Mod& mod) noexcept
-        {
-            const auto* keyword =
-                RE::BGSKeyword::GetTypedKeywordByIndex(RE::KeywordType::kAttachPoint, mod.attachPoint.keywordIndex);
-            const char* name = keyword ? keyword->formEditorID.c_str() : nullptr;
-            if (!name || !*name) {
-                return false;
-            }
-            const std::string_view id{ name };
-            return !containsAny(id, { "display" }) &&
-                containsAny(id, { "muzzle", "suppress", "silenc", "compensat", "brake", "scope", "sight", "optic",
-                                    "reflex", "holo" });
-        }
 
         [[nodiscard]] bool detachableKind(const std::uint32_t kind) noexcept
         {
@@ -137,16 +105,20 @@ namespace rock_attachment_detach
             const api::weaponparts::Api* parts{};
             std::uint64_t frameCallback{ 0 };
             bool bindFailureReported{ false };
-            bool modelsRegistered{ false };
-            // Detachable object mod -> its loose mod.
+            // Every weapon object mod with its own model -> its loose mod.
             std::unordered_map<std::uint32_t, std::uint32_t> looseModOf;
-            // The loose item models ROCK shows, one per loose mod.
+            // The muzzle and scope parts learned from ROCK's classification: one
+            // loose item model per loose mod, kept in the co-save so parts in the
+            // world show their model from the first frame after a load.
             std::vector<api::weaponparts::LooseItemModel> models;
             std::unordered_map<std::uint32_t, std::size_t> modelIndex;
+            bool modelsChanged{ false };
             Lease lease{};
             Detach detach{};
             // The weapon generation whose detachable parts carry our targets.
             std::uint64_t targetedGeneration{ 0 };
+            // The last grip whose wait for the lease was logged.
+            std::uint64_t blockedGrip{ 0 };
         };
 
         Runtime s_runtime;
@@ -156,80 +128,77 @@ namespace rock_attachment_detach
             return s_runtime.frameCallback != 0;
         }
 
-        // Every muzzle and scope object mod with its own model and a loose mod.
-        // A loose mod several such mods share shows the first; a detach of
-        // another one makes that one its model (see showModelOf).
+        // Every weapon object mod with its own model and a loose mod. Which of
+        // them detach is ROCK's classification of the part on the gun: keyword
+        // editor IDs, which would name attach points, are not loaded on VR.
         void buildCatalog()
         {
             auto* data = RE::TESDataHandler::GetSingleton();
             if (!data || !native_mods::available()) {
                 return;
             }
-            std::size_t scanned = 0;
             for (auto* mod : data->GetFormArray<RE::BGSMod::Attachment::Mod>()) {
                 if (!mod || (mod->GetFormFlags() & kModCollectionFlag) != 0 ||
                     mod->targetFormType.get() != RE::ENUM_FORM_ID::kWEAP) {
                     continue;
                 }
-                ++scanned;
                 const char* model = static_cast<const RE::TESModel*>(mod)->model.c_str();
-                if (!model || !*model || !detachableAttachPoint(*mod)) {
-                    continue;
-                }
-                auto* loose = native_mods::looseModOf(mod);
-                if (!loose) {
-                    continue;
-                }
-                s_runtime.looseModOf.emplace(mod->GetFormID(), loose->GetFormID());
-                if (s_runtime.modelIndex.try_emplace(loose->GetFormID(), s_runtime.models.size()).second) {
-                    api::weaponparts::LooseItemModel entry{};
-                    entry.baseFormId = loose->GetFormID();
-                    entry.modelFormId = mod->GetFormID();
-                    s_runtime.models.push_back(entry);
+                auto* loose = model && *model ? native_mods::looseModOf(mod) : nullptr;
+                if (loose) {
+                    s_runtime.looseModOf.emplace(mod->GetFormID(), loose->GetFormID());
                 }
             }
-            spdlog::info("Detachable parts: {} of {} weapon object mods, {} loose mods", s_runtime.looseModOf.size(),
-                scanned, s_runtime.models.size());
+            spdlog::info("Weapon parts with a model and a loose mod: {}", s_runtime.looseModOf.size());
         }
 
+        // Sends the learned models to ROCK when they changed. Any thread: ROCK
+        // takes them from serialization callbacks too.
         void registerModels() noexcept
         {
-            if (s_runtime.modelsRegistered || !bound()) {
+            if (!s_runtime.modelsChanged || !s_runtime.parts) {
                 return;
             }
-            if (s_runtime.models.empty()) {
-                buildCatalog();
-            }
-            if (s_runtime.models.size() > api::weaponparts::kMaxLooseItemModels) {
-                spdlog::warn("{} loose mods exceed ROCK's {} loose item models; the rest show their own model",
-                    s_runtime.models.size(), api::weaponparts::kMaxLooseItemModels);
-                s_runtime.models.resize(api::weaponparts::kMaxLooseItemModels);
-            }
+            s_runtime.modelsChanged = false;
             const auto status = s_runtime.parts->setLooseItemModels(s_runtime.client.owner(), s_runtime.models.data(),
                 static_cast<std::uint32_t>(s_runtime.models.size()));
             if (status != api::Status::Ok) {
-                spdlog::error("ROCK refused the loose item models (status {})", static_cast<std::uint32_t>(status));
+                spdlog::error("ROCK refused {} loose item models (status {})", s_runtime.models.size(),
+                    static_cast<std::uint32_t>(status));
                 return;
             }
-            s_runtime.modelsRegistered = true;
             spdlog::info("Registered {} loose item models with ROCK", s_runtime.models.size());
         }
 
-        // A loose mod shared by several parts shows the part just detached.
-        void showModelOf(const std::uint32_t looseMod, const std::uint32_t mod) noexcept
+        // A part ROCK classified as detachable: its loose mod shows its model. A
+        // loose mod several parts share keeps the part learned first until one
+        // of the others is detached (preferModel).
+        void learn(const std::uint32_t mod) noexcept
         {
-            const auto found = s_runtime.modelIndex.find(looseMod);
-            if (found == s_runtime.modelIndex.end() || s_runtime.models[found->second].modelFormId == mod) {
+            const auto loose = s_runtime.looseModOf.find(mod);
+            if (loose == s_runtime.looseModOf.end() ||
+                s_runtime.models.size() >= api::weaponparts::kMaxLooseItemModels ||
+                !s_runtime.modelIndex.try_emplace(loose->second, s_runtime.models.size()).second) {
                 return;
             }
-            const auto previous = s_runtime.models[found->second].modelFormId;
-            s_runtime.models[found->second].modelFormId = mod;
-            const auto status = s_runtime.parts->setLooseItemModels(s_runtime.client.owner(), s_runtime.models.data(),
-                static_cast<std::uint32_t>(s_runtime.models.size()));
-            if (status != api::Status::Ok) {
-                s_runtime.models[found->second].modelFormId = previous;
-                spdlog::warn("ROCK refused the model change of loose mod {:08X} (status {})", looseMod,
-                    static_cast<std::uint32_t>(status));
+            api::weaponparts::LooseItemModel entry{};
+            entry.baseFormId = loose->second;
+            entry.modelFormId = mod;
+            s_runtime.models.push_back(entry);
+            s_runtime.modelsChanged = true;
+        }
+
+        // The loose mod of mod shows mod: a detach, or a part from the co-save.
+        void preferModel(const std::uint32_t mod) noexcept
+        {
+            const auto loose = s_runtime.looseModOf.find(mod);
+            if (loose == s_runtime.looseModOf.end()) {
+                return;
+            }
+            learn(mod);
+            const auto found = s_runtime.modelIndex.find(loose->second);
+            if (found != s_runtime.modelIndex.end() && s_runtime.models[found->second].modelFormId != mod) {
+                s_runtime.models[found->second].modelFormId = mod;
+                s_runtime.modelsChanged = true;
             }
         }
 
@@ -428,8 +397,9 @@ namespace rock_attachment_detach
                 identity->mods.size(), state.weaponFormId, handName(state.firingHand), handName(state.supportHand),
                 removed, index ? static_cast<int>(*index) : -1);
             if (removed) {
+                preferModel(modId);
+                registerModels();
                 player->AddObjectToContainer(looseMod, nullptr, 1, nullptr, RE::ITEM_REMOVE_REASON::kNone);
-                showModelOf(detach.looseMod, modId);
                 detach.grabPending = true;
                 detach.grabDone = false;
             }
@@ -527,10 +497,23 @@ namespace rock_attachment_detach
             std::vector<api::weaponparts::Target> targets;
             for (std::uint32_t i = 0; i < (std::min)(count, static_cast<std::uint32_t>(details.size())); ++i) {
                 const auto& detail = details[i];
-                if (detail.weaponGenerationKey != generation || !detachableKind(detail.partKind) ||
-                    !s_runtime.looseModOf.contains(detail.omodFormId) || !detail.sourceKey ||
-                    std::ranges::any_of(targets, [&](const auto& t) { return t.sourceKey == detail.sourceKey; }) ||
-                    targets.size() == api::weaponparts::kMaxTargets) {
+                if (detail.weaponGenerationKey != generation || !detachableKind(detail.partKind)) {
+                    continue;
+                }
+                const char* skipped = !s_runtime.looseModOf.contains(detail.omodFormId) ? "no loose mod or model"
+                    : !detail.sourceKey ? "no source key"
+                    : std::ranges::any_of(targets, [&](const auto& t) { return t.sourceKey == detail.sourceKey; })
+                    ? "source already targeted"
+                    : targets.size() == api::weaponparts::kMaxTargets ? "target table full"
+                                                                      : nullptr;
+                const auto& b = detail.localBoundsGame;
+                spdlog::info("  part '{}' kind {} mod {:08X} body {} bounds ({:.1f},{:.1f},{:.1f})-({:.1f},{:.1f},{:.1f}): {}",
+                    detail.sourceName, detail.partKind, detail.omodFormId, detail.bodyId, b.min.x, b.min.y, b.min.z,
+                    b.max.x, b.max.y, b.max.z, skipped ? skipped : "target");
+                if (s_runtime.looseModOf.contains(detail.omodFormId)) {
+                    learn(detail.omodFormId);
+                }
+                if (skipped) {
                     continue;
                 }
                 api::weaponparts::Target target{};
@@ -547,6 +530,7 @@ namespace rock_attachment_detach
                 : s_runtime.parts->setPartTargets(owner, 0, targets.data(), static_cast<std::uint32_t>(targets.size()));
             spdlog::info("Weapon {:08X} generation {:016X}: {} detachable part targets of {} colliders (status {})",
                 state.weaponFormId, generation, targets.size(), count, static_cast<std::uint32_t>(status));
+            registerModels();
             if (status != api::Status::Ok) {
                 s_runtime.targetedGeneration = 0;
             }
@@ -569,6 +553,13 @@ namespace rock_attachment_detach
                 grip.weaponSlot == 0 && detachableKind(grip.partKind) && s_runtime.looseModOf.contains(grip.omodFormId);
             auto& lease = s_runtime.lease;
             if (!supported) {
+                // A grip on a detachable part that cannot lease yet: say once why.
+                if (grip.active && detachableKind(grip.partKind) && grip.gripSequence != s_runtime.blockedGrip) {
+                    s_runtime.blockedGrip = grip.gripSequence;
+                    spdlog::info("Grip on part {:08X} waits: weapon flags {:#x} support hand {} firing hand {}",
+                        grip.omodFormId, state.flags, static_cast<std::uint32_t>(state.supportHand),
+                        static_cast<std::uint32_t>(state.firingHand));
+                }
                 releaseLease();
                 return;
             }
@@ -695,11 +686,60 @@ namespace rock_attachment_detach
                 s_runtime.input = nullptr;
                 s_runtime.weapon = nullptr;
                 s_runtime.parts = nullptr;
-                s_runtime.modelsRegistered = false;
                 reportBindFailure("ROCK refused the binding", status);
                 return;
             }
             spdlog::info("Bound ROCK Core 2.0, Grab 2.2, Input 2.1, Weapon 2.0 and WeaponParts 2.1");
+            s_runtime.modelsChanged = true;
+        }
+
+        // Co-save record PART version 1: a count, then each learned part's
+        // object mod form ID (its loose mod comes from the current load order).
+        constexpr std::uint32_t kSaveId = 'RADT';
+        constexpr std::uint32_t kPartsRecord = 'PART';
+        constexpr std::uint32_t kPartsVersion = 1;
+
+        void F4SEAPI onSave(const F4SE::SerializationInterface* serialization)
+        {
+            const auto count = static_cast<std::uint32_t>(s_runtime.models.size());
+            if (!serialization->OpenRecord(kPartsRecord, kPartsVersion) || !serialization->WriteRecordData(count)) {
+                spdlog::error("Co-save write of the learned parts failed");
+                return;
+            }
+            for (const auto& model : s_runtime.models) {
+                serialization->WriteRecordData(model.modelFormId);
+            }
+        }
+
+        void F4SEAPI onRevert(const F4SE::SerializationInterface*)
+        {
+            s_runtime.models.clear();
+            s_runtime.modelIndex.clear();
+            s_runtime.modelsChanged = true;
+        }
+
+        void F4SEAPI onLoad(const F4SE::SerializationInterface* serialization)
+        {
+            std::uint32_t type = 0, version = 0, length = 0;
+            while (serialization->GetNextRecordInfo(type, version, length)) {
+                if (type != kPartsRecord || version != kPartsVersion) {
+                    continue;
+                }
+                std::uint32_t count = 0;
+                serialization->ReadRecordData(count);
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    std::uint32_t mod = 0;
+                    if (serialization->ReadRecordData(mod) != sizeof(mod)) {
+                        break;
+                    }
+                    if (const auto resolved = serialization->ResolveFormID(mod)) {
+                        preferModel(*resolved);
+                    }
+                }
+            }
+            // Before the loaded cells show their references.
+            registerModels();
+            spdlog::info("Restored {} learned parts from the co-save", s_runtime.models.size());
         }
     }
 
@@ -709,11 +749,27 @@ namespace rock_attachment_detach
             if (!native_mods::available()) {
                 return;
             }
+            if (s_runtime.looseModOf.empty()) {
+                buildCatalog();
+            }
             bindRock();
             registerModels();
         } catch (...) {
             spdlog::error("Attachment detach start failed");
         }
+    }
+
+    bool installSerialization() noexcept
+    {
+        const auto* serialization = F4SE::GetSerializationInterface();
+        if (!serialization) {
+            return false;
+        }
+        serialization->SetUniqueID(kSaveId);
+        serialization->SetSaveCallback(onSave);
+        serialization->SetLoadCallback(onLoad);
+        serialization->SetRevertCallback(onRevert);
+        return true;
     }
 
     void reset() noexcept

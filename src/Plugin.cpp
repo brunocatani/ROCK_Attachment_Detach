@@ -82,6 +82,9 @@ extern "C" __declspec(dllexport) bool F4SEAPI F4SEPlugin_Load(const F4SE::LoadIn
         }
         F4SE::Init(load, false);
         const auto* messaging = F4SE::GetMessagingInterface();
+        if (!rock_attachment_detach::installSerialization()) {
+            spdlog::error("F4SE serialization unavailable; learned parts are not kept across loads");
+        }
         if (!messaging || !messaging->RegisterListener(onMessage)) {
             spdlog::error("F4SE message registration failed");
             return false;
