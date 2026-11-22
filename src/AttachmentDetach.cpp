@@ -129,6 +129,7 @@ namespace rock_attachment_detach
             // The gun's connect point nodes the part plugs into ("P-Muzzle").
             std::vector<std::string> slotNodes;
             bool slotMissingReported{ false };
+            bool armed{ false };
         };
 
         // The trigger of the hand holding a part that fits, while it is armed.
@@ -965,7 +966,13 @@ namespace rock_attachment_detach
             const auto dx = slot ? slot->x - held.label.anchor.x : 0.0f;
             const auto dy = slot ? slot->y - held.label.anchor.y : 0.0f;
             const auto dz = slot ? slot->z - held.label.anchor.z : 0.0f;
-            const bool armed = slot && dx * dx + dy * dy + dz * dz <= kAttachReach * kAttachReach;
+            const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const bool armed = slot && distance <= kAttachReach;
+            if (armed != held.armed) {
+                held.armed = armed;
+                spdlog::info("Attach trigger for part {:08X} {} ({:.1f} units from its slot)", held.mod,
+                    armed ? "armed" : "disarmed", distance);
+            }
             auto& trigger = s_runtime.trigger;
             if (!armed || trigger.hand != held.hand) {
                 releaseAttachTrigger();
