@@ -11,6 +11,7 @@
 #include <ROCK/WeaponParts.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <optional>
@@ -144,6 +145,8 @@ namespace rock_attachment_detach
             std::unordered_map<std::uint32_t, std::size_t> modelIndex;
             Lease lease{};
             Detach detach{};
+            // The weapon generation whose detachable parts carry our targets.
+            std::uint64_t targetedGeneration{ 0 };
         };
 
         Runtime s_runtime;
@@ -493,6 +496,62 @@ namespace rock_attachment_detach
             }
         }
 
+        // The detachable parts of the slot-0 weapon become AttachOnly targets of
+        // this owner: the support hand may hold them even where ROCK otherwise
+        // allows only authored support grips, the grip does not steer the
+        // weapon, and ROCK names this owner as the grip's target owner, which
+        // other mods leasing the support trigger yield to. NonExclusive leaves
+        // every other part to ROCK's normal grips. Re-registered per weapon
+        // generation (the colliders the evidence names).
+        void maintainTargets() noexcept
+        {
+            const auto owner = s_runtime.client.owner();
+            api::weapon::WeaponState state{};
+            const auto generation =
+                s_runtime.weapon->getWeaponState(owner, 0, &state) == api::Status::Ok ? state.weaponGenerationKey : 0;
+            if (generation == s_runtime.targetedGeneration) {
+                return;
+            }
+            s_runtime.targetedGeneration = generation;
+            if (!generation) {
+                static_cast<void>(s_runtime.parts->clearPartTargets(owner, 0));
+                return;
+            }
+            std::array<api::weaponparts::EvidenceDetail, api::weaponparts::kMaxEvidenceDetails> details{};
+            std::uint32_t count = 0;
+            if (s_runtime.parts->copyEvidenceDetails(owner, 0, details.data(),
+                    static_cast<std::uint32_t>(details.size()), &count) != api::Status::Ok) {
+                s_runtime.targetedGeneration = 0;
+                return;
+            }
+            std::vector<api::weaponparts::Target> targets;
+            for (std::uint32_t i = 0; i < (std::min)(count, static_cast<std::uint32_t>(details.size())); ++i) {
+                const auto& detail = details[i];
+                if (detail.weaponGenerationKey != generation || !detachableKind(detail.partKind) ||
+                    !s_runtime.looseModOf.contains(detail.omodFormId) || !detail.sourceKey ||
+                    std::ranges::any_of(targets, [&](const auto& t) { return t.sourceKey == detail.sourceKey; }) ||
+                    targets.size() == api::weaponparts::kMaxTargets) {
+                    continue;
+                }
+                api::weaponparts::Target target{};
+                target.flags = static_cast<std::uint32_t>(api::weaponparts::TargetFlag::MatchSourceKey) |
+                    static_cast<std::uint32_t>(api::weaponparts::TargetFlag::NonExclusive);
+                target.grabMode = api::weaponparts::GrabMode::AttachOnly;
+                target.weaponGenerationKey = generation;
+                target.sourceKey = detail.sourceKey;
+                target.groupId = 1;
+                targets.push_back(target);
+            }
+            const auto status = targets.empty()
+                ? s_runtime.parts->clearPartTargets(owner, 0)
+                : s_runtime.parts->setPartTargets(owner, 0, targets.data(), static_cast<std::uint32_t>(targets.size()));
+            spdlog::info("Weapon {:08X} generation {:016X}: {} detachable part targets of {} colliders (status {})",
+                state.weaponFormId, generation, targets.size(), count, static_cast<std::uint32_t>(status));
+            if (status != api::Status::Ok) {
+                s_runtime.targetedGeneration = 0;
+            }
+        }
+
         // While the support hand grips a detachable part of the slot-0 weapon,
         // hold that hand's trigger; a new press detaches the part.
         void watchSupportGrip(const api::core::Snapshot& snapshot) noexcept
@@ -566,6 +625,7 @@ namespace rock_attachment_detach
                     return;
                 }
                 pollDetach(*snapshot);
+                maintainTargets();
                 if (s_runtime.detach.step == Step::Idle) {
                     watchSupportGrip(*snapshot);
                 }
@@ -660,5 +720,6 @@ namespace rock_attachment_detach
     {
         s_runtime.detach = {};
         s_runtime.lease = {};
+        s_runtime.targetedGeneration = 0;
     }
 }
