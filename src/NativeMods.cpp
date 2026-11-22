@@ -303,7 +303,8 @@ namespace rock_attachment_detach::native_mods
         static_assert(offsetof(ParentPoint, scale) == 0x34);
         static_assert(sizeof(ParentPoint) == 0x38);
 
-        // A NIF quaternion (w, x, y, z) as the rotation matrix of a column vector.
+        // A NIF quaternion (w, x, y, z) as the engine stores it in a rotation
+        // (Gamebryo's NiQuaternion::ToRotation).
         [[nodiscard]] RE::NiMatrix3 rotationOf(const float (&q)[4]) noexcept
         {
             const float w = q[0], x = q[1], y = q[2], z = q[3];
@@ -342,8 +343,12 @@ namespace rock_attachment_detach::native_mods
                         }
                         const RE::NiPoint3 local{ point->translation[0], point->translation[1], point->translation[2] };
                         RE::NiTransform world{};
-                        world.translate = parent->world.translate + parent->world.rotate * (local * parent->world.scale);
-                        world.rotate = parent->world.rotate * rotationOf(point->rotation);
+                        // Stored rotations map a local vector to world through
+                        // their transpose (ROCK's TransformMath), and a child's
+                        // stored world rotation is its local one times its parent's.
+                        world.translate = parent->world.translate +
+                            parent->world.rotate.Transpose() * (local * parent->world.scale);
+                        world.rotate = rotationOf(point->rotation) * parent->world.rotate;
                         world.scale = parent->world.scale * point->scale;
                         return world;
                     }

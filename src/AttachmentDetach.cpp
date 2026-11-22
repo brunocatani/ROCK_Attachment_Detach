@@ -727,7 +727,9 @@ namespace rock_attachment_detach
             }
             if (points.modelRoot && root3D && points.modelRoot->world.scale > 1.0e-4f) {
                 const auto& model = points.modelRoot->world;
-                held.centre = model.rotate.Transpose() * (root3D->world.translate - model.translate) * (1.0f / model.scale);
+                // World to local is the stored rotation itself; local to world
+                // its transpose (ROCK's TransformMath).
+                held.centre = model.rotate * (root3D->world.translate - model.translate) * (1.0f / model.scale);
             }
             std::string slots;
             for (const auto& name : held.slotNodes) {
@@ -943,7 +945,7 @@ namespace rock_attachment_detach
             if (held.mod && weaponReady && player && player->vrNodes.equippedWeaponNode) {
                 for (const auto& name : held.slotNodes) {
                     if (const auto point = native_mods::connectPointWorld(player->vrNodes.equippedWeaponNode, name)) {
-                        const auto target = point->translate + point->rotate * (held.centre * point->scale);
+                        const auto target = point->translate + point->rotate.Transpose() * (held.centre * point->scale);
                         slot = presentation::Point{ target.x, target.y, target.z };
                         break;
                     }
