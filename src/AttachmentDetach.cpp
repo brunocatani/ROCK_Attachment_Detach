@@ -45,10 +45,21 @@ namespace rock_attachment_detach
         // a loose item. ROCK's classification adds mod-added attach points.
         constexpr std::array<std::uint32_t, 2> kSeedSlots{ 0x0002249C, 0x00022499 };
 
+        // Muzzle devices, optics and rail accessories (lasers, flashlights and
+        // their combinations), as ROCK classifies the parts on the gun.
         [[nodiscard]] bool detachableKind(const std::uint32_t kind) noexcept
         {
-            return kind == static_cast<std::uint32_t>(PartKind::MuzzleDevice) ||
-                kind == static_cast<std::uint32_t>(PartKind::Scope) || kind == static_cast<std::uint32_t>(PartKind::Sight);
+            switch (static_cast<PartKind>(kind)) {
+            case PartKind::MuzzleDevice:
+            case PartKind::Scope:
+            case PartKind::Sight:
+            case PartKind::LaserSight:
+            case PartKind::Flashlight:
+            case PartKind::LaserFlashlightCombo:
+                return true;
+            default:
+                return false;
+            }
         }
 
         [[nodiscard]] constexpr const char* handName(const api::Hand hand) noexcept
@@ -168,7 +179,7 @@ namespace rock_attachment_detach
             std::unordered_set<std::uint32_t> partSlots;
             // Object mod -> the name of the gun it belongs to ("" when unknown).
             std::unordered_map<std::uint32_t, std::string> weaponNameOf;
-            // The muzzle and scope parts learned from ROCK's classification: one
+            // The detachable parts learned from ROCK's classification: one
             // loose item model per loose mod, kept in the co-save so parts in the
             // world show their model from the first frame after a load.
             std::vector<api::weaponparts::LooseItemModel> models;
@@ -871,7 +882,7 @@ namespace rock_attachment_detach
             job = {};
         }
 
-        // A hand holding a muzzle or scope part: the label follows it; when it
+        // A hand holding a detachable part: the label follows it; when it
         // fits the gun in the other hand, the slot is marked and, with the part
         // at the slot, that hand's trigger attaches it.
         void watchHeldPart(const api::core::Snapshot& snapshot) noexcept

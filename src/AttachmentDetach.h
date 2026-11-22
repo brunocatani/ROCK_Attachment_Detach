@@ -11,9 +11,10 @@
  * Weapon unequipWeapon / requestInventoryEquip take the weapon out of the
  * firing hand and back, Grab requestInventoryItemGrab puts the loose mod into
  * the support hand, and WeaponParts setLooseItemModels makes every loose mod
- * of a muzzle or scope part show that part's model with collision built from
+ * of a detachable part show that part's model with collision built from
  * it. This addon owns which parts detach (parts ROCK classifies as muzzle
- * devices, scopes or sights that have a model and a loose mod), the stack
+ * devices, scopes, sights, lasers or flashlights that have a model and a
+ * loose mod), the stack
  * write that removes the object mod (NativeMods.h) and the order of the
  * steps. The parts it has learned are kept in its co-save.
  *
