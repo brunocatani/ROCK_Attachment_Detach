@@ -10,6 +10,7 @@
 #include <ROCK/Input.h>
 #include <ROCK/Weapon.h>
 #include <ROCK/WeaponParts.h>
+#include <RPS/Runtime/SavedForm.h>
 
 #include <algorithm>
 #include <array>
@@ -1510,22 +1511,49 @@ namespace rock_attachment_detach
             s_runtime.modelsChanged = true;
         }
 
-        // Co-save record PART version 1: a count, then each learned part's
-        // object mod form ID (its loose mod comes from the current load order).
+        // Co-save record PART version 2: a count, then each learned part's
+        // object mod as a saved form (plugin and local ID; its loose mod comes
+        // from the current load order). Version 1 held raw form IDs, resolved
+        // through F4SE.
         constexpr std::uint32_t kSaveId = 'RADT';
         constexpr std::uint32_t kPartsRecord = 'PART';
-        constexpr std::uint32_t kPartsVersion = 1;
+        constexpr std::uint32_t kPartsVersion = 2;
+        constexpr std::uint32_t kPartsVersionRawIds = 1;
+        // Parts dropped on a load are named one by one up to this many.
+        constexpr std::uint32_t kDroppedLogLines = 8;
+        namespace saved_forms = RPS::Runtime::SavedForms;
+        using SavedFormDirectory = saved_forms::EngineFormDirectory<RE::TESDataHandler, RE::TESForm>;
 
         void F4SEAPI onSave(const F4SE::SerializationInterface* serialization)
         {
-            const auto count = static_cast<std::uint32_t>(s_runtime.models.size());
+            auto* handler = RE::TESDataHandler::GetSingleton();
+            if (!handler) {
+                spdlog::error("Co-save write of the learned parts failed: no data handler");
+                return;
+            }
+            const SavedFormDirectory directory{ *handler };
+            std::vector<saved_forms::SavedForm> parts;
+            parts.reserve(s_runtime.models.size());
+            for (const auto& model : s_runtime.models) {
+                if (auto part = saved_forms::save(model.modelFormId, directory)) {
+                    parts.push_back(std::move(*part));
+                } else {
+                    spdlog::warn("Learned part {:08X} names no loaded plugin; not saved", model.modelFormId);
+                }
+            }
+            const auto count = static_cast<std::uint32_t>(parts.size());
             if (!serialization->OpenRecord(kPartsRecord, kPartsVersion) || !serialization->WriteRecordData(count)) {
                 spdlog::error("Co-save write of the learned parts failed");
                 return;
             }
-            for (const auto& model : s_runtime.models) {
-                serialization->WriteRecordData(model.modelFormId);
+            const auto write = [&](const void* data, const std::uint32_t bytes) { return serialization->WriteRecordData(data, bytes); };
+            for (const auto& part : parts) {
+                if (!saved_forms::write(part, write)) {
+                    spdlog::error("Co-save write of the learned parts failed");
+                    return;
+                }
             }
+            spdlog::info("Saved {} learned parts (version {})", count, kPartsVersion);
         }
 
         void F4SEAPI onRevert(const F4SE::SerializationInterface*)
@@ -1537,7 +1565,38 @@ namespace rock_attachment_detach
         {
             std::uint32_t type = 0, version = 0, length = 0;
             while (serialization->GetNextRecordInfo(type, version, length)) {
-                if (type != kPartsRecord || version != kPartsVersion) {
+                if (type != kPartsRecord || (version != kPartsVersion && version != kPartsVersionRawIds)) {
+                    continue;
+                }
+                const auto learn = [](const std::uint32_t mod) {
+                    preferModel(mod);
+                    learnSlot(s_runtime.slotOf[mod]);
+                };
+                if (version == kPartsVersion) {
+                    auto* handler = RE::TESDataHandler::GetSingleton();
+                    std::uint32_t remaining = length;
+                    std::uint32_t count = 0;
+                    if (!handler || remaining < sizeof(count) || serialization->ReadRecordData(count) != sizeof(count)) {
+                        spdlog::error("Co-save record of the learned parts is unreadable");
+                        continue;
+                    }
+                    remaining -= sizeof(count);
+                    const SavedFormDirectory directory{ *handler };
+                    const auto read = [&](void* data, const std::uint32_t bytes) { return serialization->ReadRecordData(data, bytes); };
+                    std::uint32_t dropped = 0;
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        const auto part = saved_forms::read(read, remaining);
+                        if (!part) {
+                            spdlog::error("Co-save record of the learned parts cut short at {} of {}", i, count);
+                            break;
+                        }
+                        if (const auto resolved = saved_forms::resolve(*part, directory)) {
+                            learn(resolved.formID);
+                        } else if (dropped++ < kDroppedLogLines) {
+                            spdlog::info("Learned part {} {:06X} dropped: {}", part->file, part->id,
+                                saved_forms::statusName(resolved.status));
+                        }
+                    }
                     continue;
                 }
                 std::uint32_t count = 0;
@@ -1548,8 +1607,7 @@ namespace rock_attachment_detach
                         break;
                     }
                     if (const auto resolved = serialization->ResolveFormID(mod)) {
-                        preferModel(*resolved);
-                        learnSlot(s_runtime.slotOf[*resolved]);
+                        learn(*resolved);
                     }
                 }
             }

@@ -19,6 +19,12 @@ set(ROCK_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../main_projects/ROCK/in
 if(NOT EXISTS "${ROCK_INCLUDE_DIR}/ROCK/Client.h")
   message(FATAL_ERROR "ROCK_INCLUDE_DIR does not contain ROCK/Client.h: ${ROCK_INCLUDE_DIR}")
 endif()
+# RPS Framework's header-only saved-form references (RPS/Runtime/SavedForm.h) for the co-save.
+set(RPS_FRAMEWORK_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../my_frameworks_and_sdks/RPS_Framework/include" CACHE PATH
+  "RPS Framework include directory")
+if(NOT EXISTS "${RPS_FRAMEWORK_INCLUDE_DIR}/RPS/Runtime/SavedForm.h")
+  message(FATAL_ERROR "RPS_FRAMEWORK_INCLUDE_DIR does not contain RPS/Runtime/SavedForm.h: ${RPS_FRAMEWORK_INCLUDE_DIR}")
+endif()
 # RPS UI Framework draws the part label and slot marker; it is bound at runtime and
 # the addon works without it. Its panels are drawn with Dear ImGui: this copy only
 # issues calls into the context RPS UI owns, so it is built with RPS UI's shared
@@ -41,7 +47,7 @@ target_compile_definitions(attachment_imgui PUBLIC IMGUI_USER_CONFIG="RPS_UI_Fra
 
 add_library(ROCK_Attachment_Detach SHARED src/Plugin.cpp src/AttachmentDetach.cpp src/NativeMods.cpp
   src/PartPresentation.cpp "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
-target_include_directories(ROCK_Attachment_Detach PRIVATE "${ROCK_INCLUDE_DIR}" src)
+target_include_directories(ROCK_Attachment_Detach PRIVATE "${ROCK_INCLUDE_DIR}" "${RPS_FRAMEWORK_INCLUDE_DIR}" src)
 target_compile_features(ROCK_Attachment_Detach PRIVATE cxx_std_23)
 target_compile_definitions(ROCK_Attachment_Detach PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX NOMMNOSOUND UNICODE _UNICODE)
 target_compile_options(ROCK_Attachment_Detach PRIVATE /W4 /wd4715 /utf-8 /Zi /permissive-)
