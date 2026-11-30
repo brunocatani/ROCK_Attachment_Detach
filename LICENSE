@@ -1,0 +1,82 @@
+Personal Mod License, version 1.0
+
+Copyright (C) 2026 Bruno Catani.
+
+"The Mod" means the source code, data, documentation and every other file in
+this repository, and every build made from them. "The Author" means Bruno
+Catani. "The GPL" means the GNU General Public License, version 3, as
+published by the Free Software Foundation:
+https://www.gnu.org/licenses/gpl-3.0.txt
+
+The Mod is a personal mod. The Author publishes its source for others to
+read, to build for themselves and to learn from. It is not released as a mod
+for players, and nobody supports it.
+
+1. What you may do
+
+   You may do with the Mod everything the GPL allows, on the GPL's
+   conditions, except what section 2 forbids. That includes reading it,
+   building it, running it and changing it for yourself, and using its code
+   in your own mods as section 3 says.
+
+2. What you may not do without the Author's permission
+
+   Unless the Author has given you explicit permission, you may not:
+
+   a. Release the Mod. You may not publish, upload or otherwise offer the
+      Mod, a build or package of it, or a renamed, repackaged, ported,
+      translated or modified version of it, on Nexus Mods or any other mod
+      site, or in a mod list, collection or pack.
+
+   b. Vendor the Mod. You may not put the Mod, a build or package of it, or
+      a version of it as described in 2a, inside your own mod, mod list,
+      collection or pack, or ship it together with one. A mod that needs the
+      Mod names it as a requirement and points to this repository.
+
+   c. Remove or change this license or the copyright notices in the Mod.
+
+   A fork on GitHub, made with GitHub's own fork function as GitHub's Terms
+   of Service allow, does not break 2a. The fork and everything in it stay
+   under this license.
+
+3. Using the code in your own mods
+
+   You may copy parts of the Mod's source code into a mod of your own, when
+   that mod is a different mod: one that does something of its own, not the
+   Mod under another name or with small changes. Inside your mod, those
+   parts are licensed to you under the GPL, version 3 only, and section 2
+   does not apply to them. Keep the Author's copyright notice with them and
+   say where they came from.
+
+4. Permission
+
+   Permission is given only by the Author, explicitly. It covers only what
+   it names (who, which files, which use) and nothing beyond it. Silence, a
+   lack of reply, or permission given to someone else is not permission.
+
+5. This is not the GPL
+
+   This license uses the GPL's terms and adds sections 2 to 4 to them. Those
+   sections are part of this license. They are not "additional terms" or
+   "further restrictions" that the GPL lets a recipient remove, and nobody
+   who receives the Mod may drop them. Where this license and the GPL
+   disagree, this license decides.
+
+6. Other people's work
+
+   The libraries, tools and third-party files the Mod uses keep their own
+   licenses. This license covers only the Author's work.
+
+7. Ending
+
+   Your rights under this license end at once if you break it.
+
+8. No warranty
+
+   You use the Mod at your own risk. THE MOD IS PROVIDED "AS IS", WITHOUT
+   WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+   WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM,
+   DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE MOD OR THE USE
+   OR OTHER DEALINGS IN THE MOD.
